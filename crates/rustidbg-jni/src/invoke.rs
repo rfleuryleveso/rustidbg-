@@ -20,6 +20,8 @@ pub(crate) const NAMES: [&str; INVOKE_SLOTS] = [
 ];
 
 const JNI_OK: u64 = 0;
+const JNI_ERR: i64 = -1;
+const JNI_EDETACHED: i64 = -2;
 const JNI_EVERSION: i64 = -3;
 
 pub(crate) fn install(vm: &Rc<Vm>, emu: &mut Emulator) -> Result<()> {
@@ -49,13 +51,20 @@ fn call(vm: &Vm, emu: &mut Emulator, i: usize) -> Result<u64> {
     let mut a = ArgCursor::new(emu)?;
     a.int(emu)?; // JavaVM*
     match i {
-        // DestroyJavaVM, DetachCurrentThread
-        3 | 5 => Ok(JNI_OK),
+        // DestroyJavaVM
+        3 => Ok(JNI_OK),
+        // DetachCurrentThread
+        5 => Ok(if vm.detach_current() {
+            JNI_OK
+        } else {
+            JNI_ERR as u64
+        }),
         // AttachCurrentThread[AsDaemon](vm, JNIEnv** env, args)
         4 | 7 => {
             let p = a.int(emu)?;
+            let env = vm.attach_current(emu)?;
             if p != 0 {
-                emu.write_ptr(p, vm.env())?;
+                emu.write_ptr(p, env)?;
             }
             Ok(JNI_OK)
         }
@@ -72,8 +81,16 @@ fn call(vm: &Vm, emu: &mut Emulator, i: usize) -> Result<u64> {
                 }
                 return Ok(JNI_EVERSION as u64);
             }
-            emu.write_ptr(p, vm.env())?;
-            Ok(JNI_OK)
+            match vm.current_env() {
+                Some(env) => {
+                    emu.write_ptr(p, env)?;
+                    Ok(JNI_OK)
+                }
+                None => {
+                    emu.write_ptr(p, 0)?;
+                    Ok(JNI_EDETACHED as u64)
+                }
+            }
         }
     }
 }

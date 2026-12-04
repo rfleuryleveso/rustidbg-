@@ -8,14 +8,20 @@
 //! let emu = Emulator::new(Box::new(backend), EmulatorConfig::default()).unwrap();
 //! ```
 
-use rustidbg_core::{Arch, Backend, Error, Perm, Reg, Result, StopReason};
-use unicorn_engine::unicorn_const::{uc_error, Arch as UcArch, ArmCpuModel, Mode, Prot};
-use unicorn_engine::{RegisterARM, RegisterARM64, UcHookId, Unicorn};
+use std::any::Any;
+
+use rustidbg_core::{Arch, Backend, Error, FaultKind, Perm, Reg, Result, StopReason};
+use unicorn_engine::unicorn_const::{
+    uc_error, Arch as UcArch, ArmCpuModel, HookType, MemType, Mode, Prot,
+};
+use unicorn_engine::{Context, RegisterARM, RegisterARM64, UcHookId, Unicorn};
 
 #[derive(Default)]
 struct State {
     /// Exception number captured by the interrupt hook during the current run.
     pending_intr: Option<u32>,
+    /// Failed memory access captured by the invalid-memory hook.
+    pending_fault: Option<(FaultKind, u64)>,
 }
 
 /// A [`Backend`] built on Unicorn 2.
@@ -52,6 +58,20 @@ impl UnicornBackend {
         uc.add_intr_hook(|uc, intno| {
             uc.get_data_mut().pending_intr = Some(intno);
             let _ = uc.emu_stop();
+        })
+        .map_err(|e| Error::Other(uc_err(e)))?;
+        uc.add_mem_hook(HookType::MEM_INVALID, 1, 0, |uc, ty, addr, _, _| {
+            let kind = match ty {
+                MemType::READ_UNMAPPED => FaultKind::ReadUnmapped,
+                MemType::WRITE_UNMAPPED => FaultKind::WriteUnmapped,
+                MemType::FETCH_UNMAPPED => FaultKind::FetchUnmapped,
+                MemType::READ_PROT => FaultKind::ReadProtected,
+                MemType::WRITE_PROT => FaultKind::WriteProtected,
+                MemType::FETCH_PROT => FaultKind::FetchProtected,
+                _ => return false,
+            };
+            uc.get_data_mut().pending_fault = Some((kind, addr));
+            false
         })
         .map_err(|e| Error::Other(uc_err(e)))?;
 
@@ -178,7 +198,12 @@ impl Backend for UnicornBackend {
     fn reg_read(&self, reg: Reg) -> Result<u64> {
         let id = self.map_reg(reg)?;
         let v = self.uc.reg_read(id).map_err(|e| self.err(e))?;
-        Ok(self.arch.mask(v))
+        // D registers are 64 bits wide on both architectures.
+        Ok(if matches!(reg, Reg::D(_)) {
+            v
+        } else {
+            self.arch.mask(v)
+        })
     }
 
     fn reg_write(&mut self, reg: Reg, value: u64) -> Result<()> {
@@ -188,13 +213,19 @@ impl Backend for UnicornBackend {
 
     fn run(&mut self, begin: u64, until: u64) -> Result<StopReason> {
         self.uc.get_data_mut().pending_intr = None;
+        self.uc.get_data_mut().pending_fault = None;
         let r = self
             .uc
             .emu_start(begin, until, 0, self.instruction_limit as usize);
         if let Some(intno) = self.uc.get_data_mut().pending_intr.take() {
             return Ok(StopReason::Interrupt { intno });
         }
-        r.map_err(|e| self.err(e))?;
+        if let Err(e) = r {
+            if let Some((kind, addr)) = self.uc.get_data_mut().pending_fault.take() {
+                return Ok(StopReason::Fault { kind, addr });
+            }
+            return Err(self.err(e));
+        }
         if self.current_pc() == until & !1 {
             Ok(StopReason::Until)
         } else {
@@ -219,6 +250,19 @@ impl Backend for UnicornBackend {
             self.trace_hook = Some(id);
         }
         Ok(())
+    }
+
+    fn save_context(&self) -> Result<Box<dyn Any>> {
+        let mut ctx = self.uc.context_alloc().map_err(|e| self.err(e))?;
+        self.uc.context_save(&mut ctx).map_err(|e| self.err(e))?;
+        Ok(Box::new(ctx))
+    }
+
+    fn restore_context(&mut self, ctx: &dyn Any) -> Result<()> {
+        let ctx = ctx
+            .downcast_ref::<Context>()
+            .ok_or_else(|| Error::InvalidArgument("not a Unicorn context".into()))?;
+        self.uc.context_restore(ctx).map_err(|e| self.err(e))
     }
 
     fn invalidate_code(&mut self, addr: u64, size: u64) -> Result<()> {

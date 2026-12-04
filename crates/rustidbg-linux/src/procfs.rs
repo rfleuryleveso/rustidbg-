@@ -105,7 +105,7 @@ fn components(k: &Kernel, path: &str) -> Vec<String> {
         match (i, *c) {
             (0, "self") if rest.len() > 1 => out.push(pid.clone()),
             (0, "thread-self") if rest.len() > 1 => {
-                out.extend([pid.clone(), "task".into(), pid.clone()]);
+                out.extend([pid.clone(), "task".into(), k.sched.current.to_string()]);
             }
             _ => out.push(c.to_string()),
         }
@@ -121,7 +121,7 @@ pub(crate) fn lookup(emu: &Emulator, k: &Kernel, path: &str) -> Result<Node, Err
     match s.as_slice() {
         [] => Ok(dir(k, path)),
         ["self"] => Ok(link(k, path, pid)),
-        ["thread-self"] => Ok(link(k, path, format!("{pid}/task/{pid}"))),
+        ["thread-self"] => Ok(link(k, path, format!("{pid}/task/{}", k.sched.current))),
         [p, rest @ ..] if *p == pid => process(emu, k, path, rest),
         ["cpuinfo"] => Ok(file(k, path, cpuinfo(emu.arch()))),
         ["meminfo"] => Ok(file(k, path, meminfo())),
@@ -193,8 +193,8 @@ pub(crate) fn list(emu: &Emulator, k: &Kernel, path: &str) -> Result<Vec<(String
             v
         }
         [p] if *p == pid => typed(PROC_FILES, &base),
-        [p, "task"] if *p == pid => vec![(pid.clone(), DT_DIR)],
-        [p, "task", t] if *p == pid && *t == pid => typed(PROC_FILES, &base),
+        [p, "task"] if *p == pid => live_threads(k).map(|t| (t.to_string(), DT_DIR)).collect(),
+        [p, "task", t] if *p == pid && thread(k, t).is_some() => typed(PROC_FILES, &base),
         [p, "fd"] | [p, "task", _, "fd"] if *p == pid => k
             .fds
             .list()
@@ -221,18 +221,17 @@ pub(crate) fn list(emu: &Emulator, k: &Kernel, path: &str) -> Result<Vec<(String
 
 fn process(emu: &Emulator, k: &Kernel, path: &str, rest: &[&str]) -> Result<Node, Errno> {
     let pid = k.config.pid;
-    let rest = match rest {
+    let (tid, rest) = match rest {
         ["task"] => return Ok(dir(k, path)),
-        ["task", t, r @ ..] if *t == pid.to_string() => r,
-        ["task", ..] => return Err(Errno::ENOENT),
-        r => r,
+        ["task", t, r @ ..] => (thread(k, t).ok_or(Errno::ENOENT)?, r),
+        r => (pid, r),
     };
-    let comm = comm(k);
+    let comm = comm(k, tid);
     Ok(match rest {
         [] => dir(k, path),
         ["maps"] => file(k, path, maps(emu)),
-        ["status"] => file(k, path, status(emu, k, &comm)),
-        ["stat"] => file(k, path, stat(emu, k, &comm)),
+        ["status"] => file(k, path, status(emu, k, &comm, tid)),
+        ["stat"] => file(k, path, stat(emu, k, &comm, tid)),
         ["statm"] => {
             let pages = total_mapped(emu) / 4096;
             file(
@@ -289,13 +288,31 @@ fn process(emu: &Emulator, k: &Kernel, path: &str, rest: &[&str]) -> Result<Node
     })
 }
 
-fn comm(k: &Kernel) -> String {
-    let n = if k.thread_name.is_empty() {
-        &k.config.process_name
-    } else {
-        &k.thread_name
+/// Live thread ids, the idle pseudo-thread excluded.
+fn live_threads(k: &Kernel) -> impl Iterator<Item = u32> + '_ {
+    k.sched
+        .threads
+        .values()
+        .filter(|t| t.alive() && t.tid != crate::sched::IDLE_TID)
+        .map(|t| t.tid)
+}
+
+/// A live thread named by a `task/<tid>` component.
+fn thread(k: &Kernel, name: &str) -> Option<u32> {
+    let tid: u32 = name.parse().ok()?;
+    live_threads(k).find(|&t| t == tid)
+}
+
+fn comm(k: &Kernel, tid: u32) -> String {
+    let n = match k.sched.threads.get(&tid) {
+        Some(t) if !t.name.is_empty() => &t.name,
+        _ => &k.config.process_name,
     };
     n.chars().take(15).collect()
+}
+
+fn thread_mask(k: &Kernel, tid: u32) -> u64 {
+    k.sched.threads.get(&tid).map_or(0, |t| t.sigmask)
 }
 
 fn total_mapped(emu: &Emulator) -> u64 {
@@ -350,15 +367,15 @@ pub fn maps(emu: &Emulator) -> String {
     out
 }
 
-fn status(emu: &Emulator, k: &Kernel, comm: &str) -> String {
+fn status(emu: &Emulator, k: &Kernel, comm: &str, tid: u32) -> String {
     let c = &k.config;
     let vm_kb = total_mapped(emu) / 1024;
     format!(
-        "Name:\t{comm}\nUmask:\t{:04o}\nState:\tR (running)\nTgid:\t{pid}\nNgid:\t0\nPid:\t{pid}\nPPid:\t{ppid}\n\
+        "Name:\t{comm}\nUmask:\t{:04o}\nState:\tR (running)\nTgid:\t{pid}\nNgid:\t0\nPid:\t{tid}\nPPid:\t{ppid}\n\
 TracerPid:\t0\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\nGid:\t{gid}\t{gid}\t{gid}\t{gid}\nFDSize:\t64\n\
 Groups:\t3003 9997 {gid}\nVmPeak:\t{vm_kb} kB\nVmSize:\t{vm_kb} kB\nVmLck:\t0 kB\nVmPin:\t0 kB\n\
 VmHWM:\t{rss} kB\nVmRSS:\t{rss} kB\nVmData:\t{data} kB\nVmStk:\t{stk} kB\nVmExe:\t20 kB\nVmLib:\t{lib} kB\n\
-VmPTE:\t200 kB\nVmSwap:\t0 kB\nThreads:\t1\nSigQ:\t0/6517\nSigPnd:\t0000000000000000\n\
+VmPTE:\t200 kB\nVmSwap:\t0 kB\nThreads:\t{threads}\nSigQ:\t0/6517\nSigPnd:\t0000000000000000\n\
 ShdPnd:\t0000000000000000\nSigBlk:\t{mask:016x}\nSigIgn:\t0000000000001000\nSigCgt:\t{cgt:016x}\n\
 CapInh:\t0000000000000000\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\n\
 CapBnd:\t0000000000000000\nCapAmb:\t0000000000000000\nSeccomp:\t0\nCpus_allowed:\tf\n\
@@ -373,23 +390,24 @@ voluntary_ctxt_switches:\t150\nnonvoluntary_ctxt_switches:\t37\n",
         data = vm_kb / 4,
         stk = emu.stack_size() / 1024,
         lib = vm_kb / 2,
-        mask = k.sigmask,
+        threads = live_threads(k).count(),
+        mask = thread_mask(k, tid),
         cgt = k.sigactions.keys().fold(0u64, |a, s| a | (1u64 << (s - 1))),
     )
 }
 
-fn stat(emu: &Emulator, k: &Kernel, comm: &str) -> String {
+fn stat(emu: &Emulator, k: &Kernel, comm: &str, tid: u32) -> String {
     let c = &k.config;
     let vsize = total_mapped(emu);
     let start = 1000;
     let utime = k.started.elapsed().as_millis() as u64 / 10;
     format!(
-        "{pid} ({comm}) R {ppid} {ppid} 0 0 -1 4194624 2000 0 0 0 {utime} 5 0 0 20 0 1 0 {start} {vsize} {rss} \
+        "{tid} ({comm}) R {ppid} {ppid} 0 0 -1 4194624 2000 0 0 0 {utime} 5 0 0 20 0 {threads} 0 {start} {vsize} {rss} \
 18446744073709551615 1 1 0 0 0 0 {mask} 4096 {cgt} 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
-        pid = c.pid,
         ppid = c.ppid,
         rss = vsize / 4096 / 3,
-        mask = k.sigmask,
+        threads = live_threads(k).count(),
+        mask = thread_mask(k, tid),
         cgt = k.sigactions.keys().fold(0u64, |a, s| a | (1u64 << (s - 1))),
     )
 }

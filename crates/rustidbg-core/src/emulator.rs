@@ -12,11 +12,12 @@
 //! The nested call runs on the current guest stack, below the caller's frame.
 //! The caller's integer registers are saved and restored around it.
 
+use std::any::Any;
 use std::rc::Rc;
 
 use crate::abi::{Arg, Ret};
 use crate::arch::{Arch, Reg, CPSR_T};
-use crate::backend::{Backend, StopReason, INTNO_SVC};
+use crate::backend::{Backend, Fault, StopReason, INTNO_BKPT, INTNO_SVC, INTNO_UDEF};
 use crate::memory::{page_ceil, MemoryMap, Perm, Region, PAGE_SIZE};
 use crate::{Error, Result};
 
@@ -47,8 +48,42 @@ pub type HostFn = dyn Fn(&mut Emulator) -> Result<u64>;
 /// writes the result itself. Handlers take `&self` so that they can be
 /// re-entered when a syscall runs guest code, for example a signal handler.
 /// State lives behind interior mutability.
+///
+/// The other methods let a kernel implement threads and signals. Their
+/// default implementations do nothing.
 pub trait SyscallHandler {
     fn syscall(&self, emu: &mut Emulator) -> Result<()>;
+
+    /// The preemption quantum (see [`Emulator::set_quantum`]) ran out. The
+    /// handler may switch to another thread by loading its context; the run
+    /// loop resumes at the program counter loaded afterwards.
+    fn preempt(&self, _emu: &mut Emulator) -> Result<()> {
+        Ok(())
+    }
+
+    /// A host-to-guest call ([`Emulator::call_args`]) is about to run at
+    /// depth `emu.depth() + 1`. The call returns on the thread that is
+    /// current now.
+    fn call_enter(&self, _emu: &mut Emulator) {}
+
+    /// The call started at the matching [`call_enter`](Self::call_enter)
+    /// returned or failed. `emu.depth()` is back to its value before the call.
+    fn call_exit(&self, _emu: &mut Emulator) {}
+
+    /// The guest faulted. Return `true` after redirecting execution (for
+    /// example to a signal handler), `false` to stop with an error.
+    fn fault(&self, _emu: &mut Emulator, _fault: Fault) -> Result<bool> {
+        Ok(false)
+    }
+}
+
+/// The complete CPU state of a thread, from [`Emulator::save_cpu`].
+pub struct CpuContext(Box<dyn Any>);
+
+impl std::fmt::Debug for CpuContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CpuContext")
+    }
 }
 
 /// Emulator construction options.
@@ -90,6 +125,8 @@ pub struct Emulator {
     depth: u32,
     stack_top: u64,
     stack_size: u64,
+    instruction_limit: u64,
+    quantum: Option<u64>,
 }
 
 impl Emulator {
@@ -106,6 +143,8 @@ impl Emulator {
             depth: 0,
             stack_top: config.stack_top,
             stack_size: page_ceil(config.stack_size),
+            instruction_limit: 0,
+            quantum: None,
         };
         emu.map_fixed(SVC_BASE, SVC_SIZE, Perm::RX, "[rustidbg:callbacks]")?;
         // The sentinel slot holds an undefined instruction so that executing it
@@ -389,7 +428,12 @@ impl Emulator {
     }
 
     pub fn set_reg(&mut self, reg: Reg, value: u64) -> Result<()> {
-        self.backend.reg_write(reg, self.arch.mask(value))
+        let value = if matches!(reg, Reg::D(_)) {
+            value
+        } else {
+            self.arch.mask(value)
+        };
+        self.backend.reg_write(reg, value)
     }
 
     /// True when an ARM32 CPU is in Thumb state.
@@ -425,6 +469,16 @@ impl Emulator {
                 self.set_reg(Reg::X(1), value >> 32)
             }
         }
+    }
+
+    /// Save the complete CPU state, including SIMD registers and TLS.
+    pub fn save_cpu(&self) -> Result<CpuContext> {
+        self.backend.save_context().map(CpuContext)
+    }
+
+    /// Load a state saved by [`save_cpu`](Self::save_cpu).
+    pub fn restore_cpu(&mut self, ctx: &CpuContext) -> Result<()> {
+        self.backend.restore_context(ctx.0.as_ref())
     }
 
     /// Save the integer register file.
@@ -545,7 +599,14 @@ impl Emulator {
         } else {
             None
         };
+        let handler = self.syscalls.clone();
+        if let Some(h) = &handler {
+            h.call_enter(self);
+        }
         let result = self.call_inner(addr, args);
+        if let Some(h) = &handler {
+            h.call_exit(self);
+        }
         if let Some(s) = saved {
             // Restore even if the call failed, so the outer frame stays consistent.
             self.restore(&s)?;
@@ -580,26 +641,78 @@ impl Emulator {
 
     /// Run from `begin` until the program counter reaches `until`, dispatching
     /// supervisor calls on the way.
+    ///
+    /// With a quantum set, the backend stops every `quantum` instructions and
+    /// the syscall handler's [`preempt`](SyscallHandler::preempt) runs. The
+    /// instruction limit then counts instructions since the last supervisor
+    /// call or fault.
     pub fn run(&mut self, begin: u64, until: u64) -> Result<()> {
         let mut pc = begin;
+        let mut used = 0u64;
         loop {
             if pc & !1 == until {
                 return Ok(());
             }
+            let limit = self.instruction_limit;
+            let budget = match self.quantum {
+                Some(q) if limit == 0 => q,
+                Some(q) => q.min(limit.saturating_sub(used).max(1)),
+                None => limit,
+            };
+            let by_quantum = self.quantum.is_some_and(|q| budget == q);
+            self.backend.set_instruction_limit(budget);
             match self.backend.run(pc, until)? {
                 StopReason::Until => return Ok(()),
+                StopReason::Stopped if by_quantum => {
+                    used += budget;
+                    if limit != 0 && used >= limit {
+                        return Err(Error::UnexpectedStop { pc: self.pc()? });
+                    }
+                    if let Some(h) = self.syscalls.clone() {
+                        h.preempt(self)?;
+                    }
+                    pc = self.pc()?;
+                }
                 StopReason::Stopped => return Err(Error::UnexpectedStop { pc: self.pc()? }),
                 StopReason::Interrupt { intno } if intno == INTNO_SVC => {
+                    used = 0;
                     self.dispatch_svc()?;
                     pc = self.pc()?;
                 }
                 StopReason::Interrupt { intno } => {
-                    return Err(Error::Exception {
-                        pc: self.pc()?,
-                        intno,
+                    let fault = match intno {
+                        INTNO_UDEF => Some(Fault::Undefined),
+                        INTNO_BKPT => Some(Fault::Breakpoint),
+                        _ => None,
+                    };
+                    let pc_now = self.pc()?;
+                    if fault.is_some() && self.deliver_fault(fault.unwrap())? {
+                        used = 0;
+                        pc = self.pc()?;
+                        continue;
+                    }
+                    return Err(Error::Exception { pc: pc_now, intno });
+                }
+                StopReason::Fault { kind, addr } => {
+                    let pc_now = self.pc()?;
+                    if self.deliver_fault(Fault::Memory { kind, addr })? {
+                        used = 0;
+                        pc = self.pc()?;
+                        continue;
+                    }
+                    return Err(Error::Backend {
+                        pc: pc_now,
+                        msg: format!("{kind:?} memory access at {addr:#x}"),
                     });
                 }
             }
+        }
+    }
+
+    fn deliver_fault(&mut self, fault: Fault) -> Result<bool> {
+        match self.syscalls.clone() {
+            Some(h) => h.fault(self, fault),
+            None => Ok(false),
         }
     }
 
@@ -649,7 +762,24 @@ impl Emulator {
     /// Limit how many instructions one backend run may execute (0 = unlimited).
     /// This guards tests against runaway guest code.
     pub fn set_instruction_limit(&mut self, count: u64) {
+        self.instruction_limit = count;
         self.backend.set_instruction_limit(count);
+    }
+
+    /// The instruction limit set with [`set_instruction_limit`](Self::set_instruction_limit).
+    pub fn instruction_limit(&self) -> u64 {
+        self.instruction_limit
+    }
+
+    /// Preempt the guest every `quantum` instructions (`None` disables
+    /// preemption). See [`run`](Self::run).
+    pub fn set_quantum(&mut self, quantum: Option<u64>) {
+        self.quantum = quantum.filter(|&q| q > 0);
+    }
+
+    /// The preemption quantum.
+    pub fn quantum(&self) -> Option<u64> {
+        self.quantum
     }
 
     /// Write code into guest memory and invalidate cached translations for it.

@@ -7,11 +7,16 @@
 //! Every syscall is counted in [`Linux::stats`], including the ones that are
 //! not implemented. Running a real library therefore shows exactly which
 //! syscalls it needs.
+//!
+//! Threads, futexes, virtual time and signals are described in the
+//! [`sched`] and [`signal`] modules.
 
 pub mod errno;
 pub mod fd;
 mod handlers;
 mod procfs;
+pub mod sched;
+pub mod signal;
 pub mod sysno;
 pub mod vfs;
 
@@ -20,11 +25,13 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::Instant;
 
-use rustidbg_core::{Arch, Emulator, Error, Reg, Result, SyscallHandler};
+use rustidbg_core::{Arch, Emulator, Error, Fault, Reg, Result, SyscallHandler};
 
 pub use errno::Errno;
 pub use fd::FdTable;
 pub use procfs::maps;
+pub use sched::Thread;
+pub use signal::{SigAction, SigInfo};
 pub use sysno::Sysno;
 pub use vfs::Vfs;
 
@@ -48,6 +55,9 @@ pub struct LinuxConfig {
     pub process_name: String,
     /// Executable path (`/proc/self/exe`).
     pub exe_path: String,
+    /// Instructions a thread runs before another one gets the CPU, when
+    /// several threads exist.
+    pub quantum: u64,
 }
 
 impl Default for LinuxConfig {
@@ -63,6 +73,7 @@ impl Default for LinuxConfig {
             random_seed: 0x5eed_5eed_5eed_5eed,
             process_name: "rustidbg".into(),
             exe_path: "/system/bin/app_process64".into(),
+            quantum: 100_000,
         }
     }
 }
@@ -84,10 +95,12 @@ pub struct Kernel {
     pub(crate) brk: Option<(u64, u64)>,
     pub(crate) rng: u64,
     pub(crate) started: Instant,
-    pub(crate) thread_name: String,
-    pub(crate) sigmask: u64,
-    pub(crate) sigactions: BTreeMap<u32, Vec<u8>>,
-    pub(crate) clear_child_tid: u64,
+    pub(crate) sigactions: BTreeMap<u32, SigAction>,
+    /// Threads and the scheduler.
+    pub sched: sched::Sched,
+    pub(crate) sigpage: bool,
+    /// Set when the process received `SIGKILL`.
+    pub(crate) killed: Option<u32>,
     pub vfs: Vfs,
     pub fds: FdTable,
     pub cwd: String,
@@ -144,16 +157,16 @@ impl Linux {
         }
         Self {
             kernel: RefCell::new(Kernel {
-                config,
+                config: config.clone(),
                 stdout: Vec::new(),
                 stderr: Vec::new(),
                 brk: None,
                 rng,
                 started: Instant::now(),
-                thread_name,
-                sigmask: 0,
                 sigactions: BTreeMap::new(),
-                clear_child_tid: 0,
+                sched: sched::Sched::new(config.pid, thread_name, config.quantum),
+                sigpage: false,
+                killed: None,
                 vfs: Vfs::new(),
                 fds,
                 cwd: "/".into(),
@@ -209,6 +222,93 @@ impl Linux {
     pub fn config(&self) -> LinuxConfig {
         self.kernel.borrow().config.clone()
     }
+
+    /// Map the kernel's pages in the guest: the ARM32 `[vectors]` page with
+    /// the kernel user helpers, or the ARM64 `[sigpage]`. Call it once after
+    /// installing the handler; signal delivery maps them on demand otherwise.
+    pub fn install(&self, emu: &mut Emulator) -> Result<()> {
+        signal::ensure_sigpage(emu, &mut self.kernel.borrow_mut())
+    }
+
+    /// Thread ids and descriptions, in tid order.
+    pub fn threads(&self) -> Vec<(u32, String)> {
+        let k = self.kernel.borrow();
+        k.sched
+            .threads
+            .values()
+            .filter(|t| t.tid != sched::IDLE_TID)
+            .map(|t| (t.tid, t.describe()))
+            .collect()
+    }
+
+    /// The thread running now (or that ran last).
+    pub fn current_thread(&self) -> u32 {
+        self.kernel.borrow().sched.current
+    }
+
+    /// Virtual time added to the clocks so far.
+    pub fn virtual_time(&self) -> std::time::Duration {
+        std::time::Duration::from_nanos(self.kernel.borrow().sched.skew)
+    }
+
+    /// Run the other threads until each has exited or blocks with nothing
+    /// to wake it. Call it after a host call that started threads. Threads
+    /// that sleep are woken in virtual time, up to `max_time` from now.
+    ///
+    /// Must not be called from inside the guest.
+    pub fn run_threads_for(&self, emu: &mut Emulator, max_time: std::time::Duration) -> Result<()> {
+        let host = {
+            let mut k = self.kernel.borrow_mut();
+            let other = k
+                .sched
+                .threads
+                .values()
+                .any(|t| t.tid != k.sched.current && t.alive());
+            if !other {
+                return Ok(());
+            }
+            signal::ensure_sigpage(emu, &mut k)?;
+            // Park the host thread and let the idle pseudo-thread own the call.
+            let host = k.sched.current;
+            let ctx = emu.save_cpu()?;
+            let t = k.sched.cur_mut();
+            t.ctx = Some(ctx);
+            t.state = sched::State::Blocked {
+                wait: sched::Wait::Host,
+                deadline: None,
+                on_timeout: None,
+            };
+            k.sched
+                .threads
+                .insert(sched::IDLE_TID, Thread::new(sched::IDLE_TID, "idle".into()));
+            k.sched.current = sched::IDLE_TID;
+            k.sched.idle_limit = Some(sched::mono_ns(&k) + max_time.as_nanos() as u64);
+            host
+        };
+        let r = emu.call(signal::SIGPAGE_IDLE, &[]);
+        let mut k = self.kernel.borrow_mut();
+        k.sched.idle_limit = None;
+        let idle_current = k.sched.current == sched::IDLE_TID;
+        k.sched.threads.remove(&sched::IDLE_TID);
+        let t = k.sched.threads.get_mut(&host).expect("host thread");
+        t.state = sched::State::Runnable;
+        let ctx = t.ctx.take();
+        k.sched.current = host;
+        if let Some(ctx) = ctx {
+            emu.restore_cpu(&ctx)?;
+        }
+        sched::update_quantum(emu, &k);
+        r?;
+        if !idle_current {
+            return Err(Error::Other("run_threads ended on a guest thread".into()));
+        }
+        Ok(())
+    }
+
+    /// [`run_threads_for`](Self::run_threads_for) with up to an hour of virtual time.
+    pub fn run_threads(&self, emu: &mut Emulator) -> Result<()> {
+        self.run_threads_for(emu, std::time::Duration::from_secs(3600))
+    }
 }
 
 impl SyscallHandler for Linux {
@@ -246,7 +346,7 @@ impl SyscallHandler for Linux {
             args,
         };
         let res = handlers::dispatch(&mut ctx, sysno);
-        let k = ctx.k;
+        let Ctx { emu, k, .. } = ctx;
         let st = k.stats.entry(sysno).or_default();
         st.calls += 1;
         let res = match res {
@@ -267,11 +367,59 @@ impl SyscallHandler for Linux {
         } else {
             log::trace!("{}({:x?}) = {:#x}", sysno.name(), &args[..4], res.unwrap());
         }
-        set_result(emu, res)
+        if std::mem::take(&mut k.sched.no_result) {
+            // The handler loaded the registers itself.
+        } else {
+            set_result(emu, res)?;
+        }
+        after_syscall(emu, k)
+    }
+
+    fn preempt(&self, emu: &mut Emulator) -> Result<()> {
+        let Ok(mut k) = self.kernel.try_borrow_mut() else {
+            return Ok(());
+        };
+        k.sched.need_resched = true;
+        after_syscall(emu, &mut k)
+    }
+
+    fn call_enter(&self, emu: &mut Emulator) {
+        if let Ok(mut k) = self.kernel.try_borrow_mut() {
+            let cur = k.sched.current;
+            k.sched.owners.truncate(emu.depth() as usize);
+            k.sched.owners.push(cur);
+        }
+    }
+
+    fn call_exit(&self, emu: &mut Emulator) {
+        if let Ok(mut k) = self.kernel.try_borrow_mut() {
+            k.sched.owners.truncate(emu.depth() as usize);
+        }
+    }
+
+    fn fault(&self, emu: &mut Emulator, fault: Fault) -> Result<bool> {
+        let Ok(mut k) = self.kernel.try_borrow_mut() else {
+            return Ok(false);
+        };
+        signal::fault(emu, &mut k, fault)
     }
 }
 
-fn set_result(emu: &mut Emulator, r: SysResult) -> Result<()> {
+/// Reschedule if needed, then deliver signals to the thread that runs next.
+fn after_syscall(emu: &mut Emulator, k: &mut Kernel) -> Result<()> {
+    let runnable = matches!(k.sched.cur().state, sched::State::Runnable);
+    if let Some((d, _)) = k.sched.itimer {
+        if sched::mono_ns(k) >= d {
+            k.sched.need_resched = true;
+        }
+    }
+    if k.sched.need_resched || !runnable {
+        sched::schedule(emu, k)?;
+    }
+    signal::deliver(emu, k)
+}
+
+pub(crate) fn set_result(emu: &mut Emulator, r: SysResult) -> Result<()> {
     let v = match r {
         Ok(v) => v,
         Err(e) => (-(e.0 as i64)) as u64,

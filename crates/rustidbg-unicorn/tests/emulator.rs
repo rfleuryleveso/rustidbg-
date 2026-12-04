@@ -455,3 +455,103 @@ fn arg_cursor_reads_what_call_args_passes() {
         assert_eq!(*seen.borrow(), want, "{arch:?}");
     }
 }
+
+// ------------------------------------------------- threads and signals hooks
+
+/// Records faults and preemptions; on a fault it "handles" it by returning to
+/// the caller with x0 = 0xbad.
+#[derive(Default)]
+struct Hooks {
+    faults: std::cell::RefCell<Vec<(rustidbg_core::Fault, u64)>>,
+    preempts: Cell<u32>,
+    calls: Cell<i32>,
+}
+
+impl SyscallHandler for Hooks {
+    fn syscall(&self, _: &mut Emulator) -> rustidbg_core::Result<()> {
+        Ok(())
+    }
+    fn preempt(&self, emu: &mut Emulator) -> rustidbg_core::Result<()> {
+        self.preempts.set(self.preempts.get() + 1);
+        if self.preempts.get() == 3 {
+            // Leave the loop: return to the caller.
+            let lr = emu.reg(Reg::Lr)?;
+            emu.set_reg(Reg::X(0), 77)?;
+            emu.set_reg(Reg::Pc, lr)?;
+        }
+        Ok(())
+    }
+    fn call_enter(&self, _: &mut Emulator) {
+        self.calls.set(self.calls.get() + 1);
+    }
+    fn call_exit(&self, _: &mut Emulator) {
+        self.calls.set(self.calls.get() - 1);
+    }
+    fn fault(&self, emu: &mut Emulator, f: rustidbg_core::Fault) -> rustidbg_core::Result<bool> {
+        self.faults.borrow_mut().push((f, emu.reg(Reg::Pc)?));
+        let lr = emu.reg(Reg::Lr)?;
+        emu.set_reg(Reg::X(0), 0xbad)?;
+        emu.set_reg(Reg::Pc, lr)?;
+        Ok(true)
+    }
+}
+
+#[test]
+fn fault_hook_sees_address_and_faulting_pc() {
+    use rustidbg_core::{Fault, FaultKind};
+    let mut e = emu(Arch::Arm64);
+    let h = Rc::new(Hooks::default());
+    e.set_syscall_handler(h.clone());
+    let f = load(&mut e, 0, A64_NULL_DEREF);
+    assert_eq!(e.call(f, &[]).unwrap(), 0xbad);
+    let b = load(&mut e, 1, A64_BRK);
+    assert_eq!(e.call(b, &[]).unwrap(), 0xbad);
+    let faults = h.faults.borrow().clone();
+    assert_eq!(
+        faults[0],
+        (
+            Fault::Memory {
+                kind: FaultKind::ReadUnmapped,
+                addr: 0
+            },
+            f + 4
+        )
+    );
+    // As in the kernel, the PC points at the breakpoint instruction itself.
+    assert_eq!(faults[1], (Fault::Breakpoint, b));
+    assert_eq!(h.calls.get(), 0, "call_enter/call_exit are balanced");
+}
+
+#[test]
+fn quantum_preempts_spinning_code() {
+    let mut e = emu(Arch::Arm64);
+    let h = Rc::new(Hooks::default());
+    e.set_syscall_handler(h.clone());
+    let f = load(&mut e, 0, A64_LOOP);
+    e.set_instruction_limit(0);
+    e.set_quantum(Some(500));
+    assert_eq!(e.call(f, &[]).unwrap(), 77);
+    assert_eq!(h.preempts.get(), 3);
+    // The instruction limit still catches runaway code across quanta.
+    e.set_instruction_limit(1200);
+    let err = e.call(f, &[]).unwrap_err();
+    assert!(matches!(err, Error::UnexpectedStop { .. }), "{err:?}");
+}
+
+#[test]
+fn cpu_context_round_trip() {
+    for arch in [Arch::Arm64, Arch::Arm32] {
+        let mut e = emu(arch);
+        e.set_reg(Reg::X(5), 0x1234).unwrap();
+        e.set_reg(Reg::D(3), 0x4009_21fb_5444_2d18).unwrap();
+        e.set_reg(Reg::Tls, 0x7000).unwrap();
+        let ctx = e.save_cpu().unwrap();
+        e.set_reg(Reg::X(5), 0).unwrap();
+        e.set_reg(Reg::D(3), 0).unwrap();
+        e.set_reg(Reg::Tls, 0).unwrap();
+        e.restore_cpu(&ctx).unwrap();
+        assert_eq!(e.reg(Reg::X(5)).unwrap(), 0x1234, "{arch:?}");
+        assert_eq!(e.reg(Reg::D(3)).unwrap(), 0x4009_21fb_5444_2d18, "{arch:?}");
+        assert_eq!(e.reg(Reg::Tls).unwrap(), 0x7000, "{arch:?}");
+    }
+}

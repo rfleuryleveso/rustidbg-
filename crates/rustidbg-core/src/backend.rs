@@ -6,6 +6,8 @@
 //! handles the call in Rust with full mutable access to the emulator state.
 //! This avoids callbacks re-entering the backend while it is running.
 
+use std::any::Any;
+
 use crate::arch::{Arch, Reg};
 use crate::memory::Perm;
 use crate::Result;
@@ -19,8 +21,44 @@ pub enum StopReason {
     /// number; [`INTNO_SVC`] is a supervisor call. The program counter already
     /// points after the faulting instruction.
     Interrupt { intno: u32 },
+    /// A memory access failed. The program counter points at the faulting
+    /// instruction.
+    Fault { kind: FaultKind, addr: u64 },
     /// Execution stopped for another reason (instruction budget, explicit stop).
     Stopped,
+}
+
+/// The kind of a failed memory access.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FaultKind {
+    ReadUnmapped,
+    WriteUnmapped,
+    FetchUnmapped,
+    ReadProtected,
+    WriteProtected,
+    FetchProtected,
+}
+
+impl FaultKind {
+    /// True for an access to unmapped memory (`SEGV_MAPERR`), false for a
+    /// permission fault (`SEGV_ACCERR`).
+    pub fn unmapped(self) -> bool {
+        matches!(
+            self,
+            Self::ReadUnmapped | Self::WriteUnmapped | Self::FetchUnmapped
+        )
+    }
+}
+
+/// A CPU fault the guest may handle with a signal handler.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fault {
+    /// A failed memory access at `addr`.
+    Memory { kind: FaultKind, addr: u64 },
+    /// An undefined instruction.
+    Undefined,
+    /// A breakpoint instruction (`brk` / `bkpt`).
+    Breakpoint,
 }
 
 /// Exception number of a supervisor call (`svc`), as reported by Unicorn
@@ -29,6 +67,9 @@ pub const INTNO_SVC: u32 = 2;
 
 /// Exception number of a breakpoint (`bkpt` / `brk`), QEMU's `EXCP_BKPT`.
 pub const INTNO_BKPT: u32 = 7;
+
+/// Exception number of an undefined instruction, QEMU's `EXCP_UDEF`.
+pub const INTNO_UDEF: u32 = 1;
 
 /// A CPU emulation backend.
 pub trait Backend {
@@ -64,6 +105,13 @@ pub trait Backend {
     /// Install a per-instruction trace callback, or remove it with `None`.
     /// The callback receives the address and size of each instruction.
     fn set_code_trace(&mut self, cb: Option<Box<dyn FnMut(u64, u32)>>) -> Result<()>;
+
+    /// Save the complete CPU state: integer and SIMD registers, flags, TLS
+    /// and the execution state (ARM or Thumb).
+    fn save_context(&self) -> Result<Box<dyn Any>>;
+
+    /// Restore a state saved by [`save_context`](Backend::save_context).
+    fn restore_context(&mut self, ctx: &dyn Any) -> Result<()>;
 
     /// Drop cached translations for `[addr, addr+size)` after guest code was
     /// modified by the host.

@@ -33,6 +33,14 @@ pub enum Error {
     #[error("guest exited with status {0}")]
     Exit(i32),
 
+    /// The process was killed by a signal whose action is the default one.
+    #[error("guest killed by signal {0}")]
+    Signal(i32),
+
+    /// Every guest thread is blocked and nothing can wake them.
+    #[error("deadlock: {0}")]
+    Deadlock(String),
+
     /// Any other error.
     #[error("{0}")]
     Other(String),

@@ -76,6 +76,7 @@ struct State {
 }
 
 type SymbolResolver = Rc<dyn Fn(&mut Emulator, &str) -> Option<u64>>;
+type ThreadResolver = Rc<dyn Fn() -> u32>;
 
 /// The fake Java VM.
 pub struct Vm {
@@ -87,6 +88,10 @@ pub struct Vm {
     invoke_stats: RefCell<Vec<u64>>,
     strict: Cell<bool>,
     resolver: RefCell<Option<SymbolResolver>>,
+    /// Current guest thread id, when the VM knows about threads.
+    thread: RefCell<Option<ThreadResolver>>,
+    /// `JNIEnv` of each attached thread.
+    envs: RefCell<std::collections::BTreeMap<u32, u64>>,
 }
 
 impl Vm {
@@ -101,6 +106,8 @@ impl Vm {
             invoke_stats: RefCell::new(vec![0; INVOKE_SLOTS]),
             strict: Cell::new(true),
             resolver: RefCell::new(None),
+            thread: RefCell::new(None),
+            envs: RefCell::new(std::collections::BTreeMap::new()),
         });
         env::install(&vm, emu)?;
         invoke::install(&vm, emu)?;
@@ -131,6 +138,66 @@ impl Vm {
     /// Guest address of the `JNIEnv`.
     pub fn env(&self) -> u64 {
         self.env.get()
+    }
+
+    /// Tell the VM how to find the current guest thread. The thread current
+    /// now is attached with [`env`](Self::env); other threads must call
+    /// `AttachCurrentThread`, which gives each its own `JNIEnv`, and `GetEnv`
+    /// on a thread that is not attached returns `JNI_EDETACHED`.
+    ///
+    /// All threads share one local reference table.
+    pub fn set_thread_resolver(&self, f: impl Fn() -> u32 + 'static) {
+        let main = f();
+        *self.thread.borrow_mut() = Some(Rc::new(f));
+        let mut envs = self.envs.borrow_mut();
+        envs.clear();
+        envs.insert(main, self.env.get());
+    }
+
+    /// The current thread's `JNIEnv`, or `None` if it is not attached.
+    pub fn current_env(&self) -> Option<u64> {
+        let resolver = self.thread.borrow().clone();
+        match resolver {
+            None => Some(self.env.get()),
+            Some(f) => self.envs.borrow().get(&f()).copied(),
+        }
+    }
+
+    /// Attach the current thread, creating its `JNIEnv` if needed.
+    pub(crate) fn attach_current(&self, emu: &mut Emulator) -> Result<u64> {
+        if let Some(env) = self.current_env() {
+            return Ok(env);
+        }
+        let tid = (self.thread.borrow().as_ref().unwrap())();
+        let w = emu.ptr_size();
+        let env = self.state.borrow_mut().heap.alloc(emu, w)?;
+        let table = emu.read_ptr(self.env.get())?;
+        emu.write_ptr(env, table)?;
+        self.envs.borrow_mut().insert(tid, env);
+        log::debug!("thread {tid} attached with JNIEnv {env:#x}");
+        Ok(env)
+    }
+
+    /// Detach the current thread. The thread that created the VM stays attached.
+    pub(crate) fn detach_current(&self) -> bool {
+        let Some(f) = self.thread.borrow().clone() else {
+            return true;
+        };
+        let tid = f();
+        let mut envs = self.envs.borrow_mut();
+        match envs.get(&tid) {
+            Some(&e) if e == self.env.get() => true,
+            Some(_) => {
+                envs.remove(&tid);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Thread ids attached to the VM.
+    pub fn attached_threads(&self) -> Vec<u32> {
+        self.envs.borrow().keys().copied().collect()
     }
 
     /// Guest address of the `JavaVM`.

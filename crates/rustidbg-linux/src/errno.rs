@@ -66,6 +66,13 @@ errnos! {
     ETIMEDOUT = 110, "Connection timed out";
 }
 
+impl Errno {
+    /// The value a syscall returns for this error: `-errno` as a register value.
+    pub fn as_ret(self) -> u64 {
+        (-(self.0 as i64)) as u64
+    }
+}
+
 impl std::fmt::Display for Errno {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}({})", self.name(), self.0)

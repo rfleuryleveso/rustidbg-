@@ -247,12 +247,20 @@ fn read_from(c: &mut Ctx, f: &OpenFileRef, len: usize, at: Option<u64>) -> Resul
             c.k.stdin.drain(..n).collect()
         }
         FileKind::Device(Device::Stdout | Device::Stderr) => Vec::new(),
-        FileKind::PipeRead(p) => {
-            let mut p = p.borrow_mut();
+        FileKind::PipeRead(pipe) => {
+            let mut p = pipe.borrow_mut();
             if p.data.is_empty() {
                 if p.writers > 0 {
-                    // Nothing can be written while we "block" in a single thread.
-                    return Err(Errno::EAGAIN);
+                    // Block until another thread writes, unless nobody else
+                    // could ever write.
+                    if f.flags & O_NONBLOCK != 0 || c.k.sched.live() < 2 {
+                        return Err(Errno::EAGAIN);
+                    }
+                    let w = crate::sched::Wait::Pipe(Rc::downgrade(pipe));
+                    drop(p);
+                    drop(f);
+                    crate::sched::block_restart(c, w, None)?;
+                    return Ok(Vec::new());
                 }
                 return Ok(Vec::new());
             }

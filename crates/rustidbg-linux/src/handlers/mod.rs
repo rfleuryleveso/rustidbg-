@@ -5,7 +5,7 @@
 
 use rustidbg_core::{page_ceil, Arch, Error, Perm, Reg, Result, PAGE_SIZE};
 
-use crate::{Ctx, Errno, SharedMap, SysResult, Sysno};
+use crate::{sched, signal, Ctx, Errno, SharedMap, SysResult, Sysno};
 
 pub(crate) mod fs;
 
@@ -43,22 +43,51 @@ pub(crate) fn dispatch(c: &mut Ctx, s: Sysno) -> Option<Result<SysResult>> {
     use Sysno::*;
     let a = c.args;
     let r = match s {
-        // process lifecycle
-        exit | exit_group => return Some(Err(Error::Exit(a[0] as i32))),
+        // process and thread lifecycle
+        exit_group => return Some(Err(Error::Exit(a[0] as i32))),
+        exit => return Some(sched::sys_exit(c, a[0])),
+        clone => sched::sys_clone(c, a[0], a[1], a[2], a[3], a[4]),
+        fork | vfork => {
+            log::warn!("fork is not supported");
+            Err(Errno::EAGAIN)
+        }
+        clone3 => Err(Errno::ENOSYS),
+        wait4 | waitid => Err(Errno::ECHILD),
 
         // identity
         getpid => Ok(c.k.config.pid as u64),
-        gettid => Ok(c.k.config.pid as u64),
+        gettid => Ok(c.k.sched.current as u64),
         getppid => Ok(c.k.config.ppid as u64),
         getuid | geteuid | getuid32 | geteuid32 => Ok(c.k.config.uid as u64),
         getgid | getegid | getgid32 | getegid32 => Ok(c.k.config.gid as u64),
-        set_tid_address => {
-            c.k.clear_child_tid = a[0];
-            Ok(c.k.config.pid as u64)
-        }
+        set_tid_address => sched::sys_set_tid_address(c, a[0]),
         uname => sys_uname(c, a[0]),
         prctl => sys_prctl(c),
-        sched_yield => Ok(0),
+
+        // scheduling
+        sched_yield => sched::sys_sched_yield(c),
+        sched_getaffinity => sched::sys_sched_getaffinity(c, a[0], a[1], a[2]),
+        sched_setaffinity => sched::check_tid(c, a[0]).map(|_| 0),
+        sched_getscheduler => sched::check_tid(c, a[0]).map(|_| 0), // SCHED_OTHER
+        sched_setscheduler | sched_setparam => sched::check_tid(c, a[0]).map(|_| 0),
+        sched_getparam => sched::check_tid(c, a[0]).and_then(|_| {
+            c.emu.write_u32(a[1], 0).map_err(fault)?;
+            Ok(0)
+        }),
+        sched_get_priority_min | sched_get_priority_max => match a[0] {
+            0 | 3 | 5 => Ok(0), // OTHER, BATCH, IDLE
+            1 | 2 => Ok(if s == sched_get_priority_min { 1 } else { 99 }), // FIFO, RR
+            _ => Err(Errno::EINVAL),
+        },
+        getpriority => Ok(20), // nice 0, as the raw syscall reports it
+        setpriority => Ok(0),
+        set_robust_list => sched::sys_robust_list(c, true),
+        get_robust_list => sched::sys_robust_list(c, false),
+        membarrier => Ok(if a[0] == 0 { 1 } else { 0 }), // QUERY: MEMBARRIER_CMD_GLOBAL
+        rseq => Err(Errno::ENOSYS),
+        nanosleep => sched::sys_nanosleep(c, 1, false, a[0], a[1], false),
+        clock_nanosleep => sched::sys_nanosleep(c, a[0], a[1] & 1 != 0, a[2], a[3], false),
+        clock_nanosleep_time64 => sched::sys_nanosleep(c, a[0], a[1] & 1 != 0, a[2], a[3], true),
 
         // memory
         mmap => sys_mmap(c, a[0], a[1], a[2], a[3], a[4], a[5]),
@@ -180,13 +209,30 @@ pub(crate) fn dispatch(c: &mut Ctx, s: Sysno) -> Option<Result<SysResult>> {
         gettimeofday => sys_gettimeofday(c, a[0]),
         getrandom => sys_getrandom(c, a[0], a[1]),
 
-        // signals: recorded only (delivery comes in milestone 5)
-        rt_sigaction => sys_rt_sigaction(c, a[0], a[1], a[2], a[3]),
-        rt_sigprocmask => sys_rt_sigprocmask(c, a[0], a[1], a[2]),
-        sigaltstack => Ok(0),
+        // signals
+        rt_sigaction => signal::sys_rt_sigaction(c, a[0], a[1], a[2], a[3]),
+        sigaction => signal::sys_sigaction(c, a[0], a[1], a[2]),
+        rt_sigprocmask => signal::sys_rt_sigprocmask(c, a[0], a[1], a[2]),
+        rt_sigpending => signal::sys_rt_sigpending(c, a[0]),
+        rt_sigsuspend => signal::sys_rt_sigsuspend(c, a[0]),
+        rt_sigtimedwait => signal::sys_rt_sigtimedwait(c, a[0], a[1], a[2], false),
+        rt_sigtimedwait_time64 => signal::sys_rt_sigtimedwait(c, a[0], a[1], a[2], true),
+        rt_sigreturn => return Some(signal::sys_sigreturn(c, true)),
+        sigreturn => return Some(signal::sys_sigreturn(c, false)),
+        sigaltstack => signal::sys_sigaltstack(c, a[0], a[1]),
+        kill => return Some(signal::sys_kill(c, a[0], a[1])),
+        tgkill => return Some(signal::sys_tgkill(c, Some(a[0]), a[1], a[2])),
+        tkill => return Some(signal::sys_tgkill(c, None, a[0], a[1])),
+        rt_sigqueueinfo => return Some(signal::sys_sigqueueinfo(c, a[0], None, a[1], a[2])),
+        rt_tgsigqueueinfo => {
+            return Some(signal::sys_sigqueueinfo(c, a[0], Some(a[1]), a[2], a[3]))
+        }
+        setitimer => signal::sys_setitimer(c, a[0], a[1], a[2]),
+        getitimer => signal::sys_getitimer(c, a[0], a[1]),
 
-        // threads: single-threaded futex semantics (milestone 5 adds a scheduler)
-        futex => sys_futex(c, a[0], a[1], a[2]),
+        // threads
+        futex => sched::sys_futex(c, false),
+        futex_time64 => sched::sys_futex(c, true),
 
         // ARM private
         arm_set_tls => c
@@ -247,11 +293,11 @@ fn sys_prctl(c: &mut Ctx) -> SysResult {
     match a[0] {
         PR_SET_NAME => {
             let name = c.emu.read_cstr(a[1], 15).map_err(fault)?;
-            c.k.thread_name = String::from_utf8_lossy(&name).into_owned();
+            c.k.sched.cur_mut().name = String::from_utf8_lossy(&name).into_owned();
             Ok(0)
         }
         PR_GET_NAME => {
-            let mut name = c.k.thread_name.clone().into_bytes();
+            let mut name = c.k.sched.cur().name.clone().into_bytes();
             name.truncate(15);
             c.emu.write_cstr(a[1], &name).map_err(fault)?;
             Ok(0)
@@ -595,16 +641,16 @@ fn emit(c: &mut Ctx, fd: u64, data: &[u8]) -> SysResult {
 // --------------------------------------------------------------------- time
 
 fn now(c: &Ctx, clock: u64) -> std::result::Result<(u64, u64), Errno> {
-    let d = match clock {
+    let ns = match clock {
         // REALTIME, REALTIME_COARSE, TAI
-        0 | 5 | 11 => std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default(),
-        // MONOTONIC, PROCESS/THREAD_CPUTIME, MONOTONIC_RAW, MONOTONIC_COARSE, BOOTTIME
-        1 | 2 | 3 | 4 | 6 | 7 => c.k.started.elapsed() + std::time::Duration::from_secs(3600),
+        0 | 5 | 11 => sched::real_ns(c.k),
+        // MONOTONIC, MONOTONIC_RAW, MONOTONIC_COARSE, BOOTTIME (with virtual time)
+        1 | 4 | 6 | 7 => sched::mono_ns(c.k),
+        // PROCESS/THREAD_CPUTIME: real time only
+        2 | 3 => c.k.started.elapsed().as_nanos() as u64,
         _ => return Err(Errno::EINVAL),
     };
-    Ok((d.as_secs(), d.subsec_nanos() as u64))
+    Ok((ns / 1_000_000_000, ns % 1_000_000_000))
 }
 
 fn write_pair(
@@ -656,76 +702,4 @@ fn sys_getrandom(c: &mut Ctx, buf: u64, len: u64) -> SysResult {
     let out = random_bytes(c.k, len.min(0x200_0000) as usize);
     c.emu.write_bytes(buf, &out).map_err(fault)?;
     Ok(out.len() as u64)
-}
-
-// ------------------------------------------------------------------ signals
-
-fn sys_rt_sigaction(c: &mut Ctx, sig: u64, act: u64, oact: u64, setsize: u64) -> SysResult {
-    let sig = sig as u32;
-    if sig == 0 || sig > 64 || setsize != 8 || sig == 9 || sig == 19 {
-        return Err(Errno::EINVAL);
-    }
-    // struct sigaction is 4 words on both ABIs (handler, flags, restorer, mask),
-    // with a 64-bit mask on ARM32 (kernel layout: handler, flags, restorer, mask[2]).
-    let size = match c.arch() {
-        Arch::Arm64 => 32,
-        Arch::Arm32 => 20,
-    };
-    if oact != 0 {
-        let old =
-            c.k.sigactions
-                .get(&sig)
-                .cloned()
-                .unwrap_or_else(|| vec![0; size]);
-        c.emu.write_bytes(oact, &old).map_err(fault)?;
-    }
-    if act != 0 {
-        let new = c.emu.read_bytes(act, size).map_err(fault)?;
-        c.k.sigactions.insert(sig, new);
-    }
-    Ok(0)
-}
-
-fn sys_rt_sigprocmask(c: &mut Ctx, how: u64, set: u64, oset: u64) -> SysResult {
-    let old = c.k.sigmask;
-    if set != 0 {
-        let v = c.emu.read_u64(set).map_err(fault)?;
-        c.k.sigmask = match how {
-            0 => old | v,  // SIG_BLOCK
-            1 => old & !v, // SIG_UNBLOCK
-            2 => v,        // SIG_SETMASK
-            _ => return Err(Errno::EINVAL),
-        };
-        // SIGKILL and SIGSTOP cannot be blocked.
-        c.k.sigmask &= !((1 << 8) | (1 << 18));
-    }
-    if oset != 0 {
-        c.emu.write_u64(oset, old).map_err(fault)?;
-    }
-    Ok(0)
-}
-
-// ------------------------------------------------------------------- futex
-
-const FUTEX_WAIT: u64 = 0;
-const FUTEX_WAKE: u64 = 1;
-const FUTEX_WAIT_BITSET: u64 = 9;
-const FUTEX_WAKE_BITSET: u64 = 10;
-
-fn sys_futex(c: &mut Ctx, uaddr: u64, op: u64, val: u64) -> SysResult {
-    let cmd = op & 0x7f;
-    match cmd {
-        FUTEX_WAIT | FUTEX_WAIT_BITSET => {
-            let cur = c.emu.read_u32(uaddr).map_err(fault)?;
-            if cur != val as u32 {
-                return Err(Errno::EAGAIN);
-            }
-            // With a single thread nobody can wake us: report a timeout
-            // instead of hanging forever.
-            log::warn!("futex wait on {uaddr:#x} with no other thread: returning ETIMEDOUT");
-            Err(Errno::ETIMEDOUT)
-        }
-        FUTEX_WAKE | FUTEX_WAKE_BITSET => Ok(0),
-        _ => Err(Errno::ENOSYS),
-    }
 }

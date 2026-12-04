@@ -325,6 +325,7 @@ _Static_assert(offsetof(struct JNINativeInterface, GetObjectRefType) == 232 * si
 #define JNI_TRUE 1
 #define JNI_OK 0
 #define JNI_ERR (-1)
+#define JNI_EDETACHED (-2)
 #define JNI_EVERSION (-3)
 #define JNI_COMMIT 1
 #define JNI_ABORT 2

@@ -72,7 +72,7 @@ tests/fixtures/         C sources + prebuilt .so for arm/arm64 (built with NDK r
 
 ## Milestones
 
-Progress: milestones 1 to 4 are done (see below).
+Progress: milestones 1 to 5 are done (see below).
 
 1. ✅ **Skeleton:** workspace, `Backend` trait, Unicorn backend, memory manager. Test: run a raw ARM64 and ARM32 code blob.
 2. ✅ **ELF loader and linker:** load Bionic `libc.so`, run its init, and call `strlen`/`sprintf`. Handle Thumb interworking on ARM32.
@@ -92,7 +92,14 @@ Progress: milestones 1 to 4 are done (see below).
    overloaded forms), strict and lenient handling of unknown Java methods, and `liblog` redirected to a logcat.
    A C fixture calls every slot in `...`, `V` and `A` forms with mixed argument types on both ABIs, and a test
    fails if any slot was never called.
-5. **Threads, futex and signals:** `pthread_create`/`join` and mutex fixtures work.
+5. ✅ **Threads, futex and signals:** `pthread_create`/`join` and mutex fixtures work.
+   Delivered: full CPU context switching, a round-robin scheduler with preemption, `clone` and thread exit
+   (`CLONE_CHILD_CLEARTID` wakes `pthread_join`), all common futex operations, virtual time for sleeps and timeouts,
+   deadlock reports, pipe reads that block, `/proc/self/task`, and the ARM32 kernel user helpers. Signals have
+   per-thread masks, kernel-layout frames on both ABIs, `sigaltstack`, `sigsuspend`, `sigtimedwait`, `setitimer`,
+   and faults delivered as `SIGSEGV`/`SIGILL`/`SIGTRAP`. JNI threads attach with their own `JNIEnv`. A C fixture
+   covers mutexes under heavy preemption, condition variables, joins, thread keys, spinning without syscalls,
+   sleeping, signals between threads, and recovery from `SIGSEGV` with `siglongjmp`, on both ABIs.
 6. **Coverage push:** extend the matrix, close gaps, and wire up CI, llvm-cov and the CLI with instruction and memory tracing.
 
 ## Files to create first (milestone 1–2)

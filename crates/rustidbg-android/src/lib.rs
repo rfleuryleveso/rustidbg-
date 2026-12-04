@@ -123,6 +123,7 @@ impl AndroidEmulator {
         }
         let linux = Rc::new(Linux::new(linux_config));
         emu.set_syscall_handler(linux.clone());
+        linux.install(&mut emu)?;
         {
             let area = PropertyArea::build(&config.properties)
                 .map_err(|e| Error::InvalidArgument(format!("system properties: {e:?}")))?;
@@ -272,6 +273,8 @@ impl AndroidEmulator {
             ids.into_iter()
                 .find_map(|id| symbol_address(&linker, emu, id, name).ok().flatten())
         });
+        let linux = self.linux.clone();
+        vm.set_thread_resolver(move || linux.current_thread());
         self.vm = Some(vm.clone());
         Ok(vm)
     }
@@ -318,6 +321,12 @@ impl AndroidEmulator {
         self.free(n)?;
         self.free(buf)?;
         Ok(((len as u32) > 0).then_some(v))
+    }
+
+    /// Run the threads the guest started until each has exited or blocks
+    /// with nothing to wake it (see [`Linux::run_threads`]).
+    pub fn run_threads(&mut self) -> Result<()> {
+        self.linux.run_threads(&mut self.emu)
     }
 
     /// Everything the guest wrote to stdout.

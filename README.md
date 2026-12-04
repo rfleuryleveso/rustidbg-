@@ -13,12 +13,14 @@ The goal is to match unidbg's core use case and do better on three points:
 * **Test coverage.** Per-syscall and per-JNI-function tests on both ABIs,
   line coverage in CI, and a generated coverage matrix.
 
-> Status: **milestone 4 of 6.** Bionic's own `libc.so` (Android 6.0) loads and
+> Status: **milestone 5 of 6.** Bionic's own `libc.so` (Android 6.0) loads and
 > initializes on ARM64 and ARM32, and library code can call `printf`, `malloc`,
 > `qsort`, `dlopen`, `fopen`, `opendir`, `mmap`, `__system_property_get` and so on
 > against a virtual filesystem with a synthesized `/proc`. A fake JVM runs
 > `JNI_OnLoad` and native methods, with all 229 `JNIEnv` functions implemented and
-> each one exercised by a test on both ABIs. Threads come next. See [docs/ROADMAP.md](docs/ROADMAP.md).
+> each one exercised by a test on both ABIs. Bionic's pthreads run on a
+> deterministic scheduler with real futexes and virtual time, and signals reach
+> guest handlers, including `SIGSEGV` from a faulting access. See [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Workspace
 
@@ -27,7 +29,7 @@ The goal is to match unidbg's core use case and do better on three points:
 | `rustidbg-core` | `Backend` trait, `Emulator` (address space, guest calls, host callbacks, syscall dispatch), `MemoryMap` |
 | `rustidbg-unicorn` | Unicorn 2 backend (ARMv7-A Cortex-A15 and ARMv8-A, FP/SIMD enabled) |
 | `rustidbg-elf` | ELF parser and Bionic-compatible dynamic linker: REL/RELA, Android packed relocations (APS2), RELR, IFUNC/IRELATIVE, GNU and SysV hash, symbol versions, RELRO, constructor ordering, load rollback; host `libdl` (`dlopen`, `dlsym`, `dladdr`, `dl_iterate_phdr`, `dl_unwind_find_exidx`, ...) |
-| `rustidbg-linux` | Syscall layer with tables generated from Linux 6.12 for both ABIs and per-syscall statistics that include unimplemented calls; overlay VFS with host mounts, descriptor table, pipes, synthesized `/proc`, file-backed `mmap` |
+| `rustidbg-linux` | Syscall layer with tables generated from Linux 6.12 for both ABIs and per-syscall statistics that include unimplemented calls; overlay VFS with host mounts, descriptor table, pipes, synthesized `/proc`, file-backed `mmap`; threads with a deterministic scheduler, futexes, virtual time and deadlock detection; signals with kernel-layout frames and fault delivery |
 | `rustidbg-jni` | Fake JVM: the complete `JNIEnv` (233 slots) and `JavaVM` tables, ART-style indirect references, a `Jvm` trait for app-specific Java behaviour, built-in `java.lang` basics, per-slot call statistics |
 | `rustidbg-android` | `AndroidEmulator`: process setup (TLS, `KernelArgumentBlock`, auxv), bundled Bionic SDK 23 libraries (also visible at `/system/lib[64]`), system properties, `liblog` to an in-memory logcat, JNI entry points, high-level API |
 
@@ -105,6 +107,35 @@ android.linux.vfs().mount("/sdcard", "/path/on/host", false); // read-only: writ
 assert_eq!(android.property("ro.build.version.sdk")?.as_deref(), Some("23"));
 ```
 
+### Threads and signals
+
+```rust
+let lib = android.load_library_file("libworker.so")?;
+android.call_symbol(lib, "start_workers", &[])?; // pthread_create, mutexes, condvars...
+android.run_threads()?;                           // let detached threads finish
+println!("{:?}", android.linux.threads());        // tid, name and state of each thread
+```
+
+* `clone` creates threads that share the CPU. A thread runs until it blocks
+  (`futex`, `nanosleep`, an empty pipe, `sigsuspend`, ...), yields, exits or
+  uses up its quantum (100,000 instructions, `LinuxConfig::quantum`), and the
+  next one is picked round-robin. Runs are deterministic.
+* Time is virtual. When every thread waits with a timeout, the clocks jump to
+  the earliest deadline, so `sleep(10)` returns at once and the guest sees ten
+  seconds pass.
+* When every thread waits with no timeout, emulation stops with
+  `Error::Deadlock`, which names what each thread waits for
+  (`tid 4243 "worker" futex wait on 0x40123450`).
+* Signals have per-thread masks and pending sets. Handlers get a kernel-layout
+  `siginfo_t` and `ucontext_t`, on the alternate stack with `SA_ONSTACK`, and
+  `rt_sigreturn` applies changes the handler made to the saved registers. An
+  unmapped access, an undefined instruction or a breakpoint is delivered as
+  `SIGSEGV`, `SIGILL` or `SIGTRAP` when the guest handles it. A default action
+  that kills ends emulation with `Error::Signal`.
+* Threads must call `AttachCurrentThread` before using JNI; each gets its own
+  `JNIEnv`. All threads share one local reference table.
+* `fork` fails with `EAGAIN`; there is one process.
+
 ### How it works
 
 * The backend stops on every `svc`, and the run loop dispatches it in Rust.
@@ -117,6 +148,10 @@ assert_eq!(android.property("ro.build.version.sdk")?.as_deref(), Some("23"));
   back in host callbacks.
 * `Emulator::call` is re-entrant. A callback can call guest code, which can
   call more callbacks. The interrupted frame's registers are saved and restored.
+* A thread switch saves the complete CPU state (Unicorn contexts) and loads
+  another. A host call returns on the thread that made it: the kernel records
+  the owner of each call depth and does not run an outer owner until the inner
+  call returns.
 
 ## Building
 
