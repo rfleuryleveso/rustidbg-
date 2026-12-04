@@ -27,6 +27,10 @@ build() { # abi target libdir extra...
     done
     clang --target=$target $common $thumb -Wl,-soname,libfix_dl.so -L"$d" -L"$bionic/$libdir" \
         -o "$d/libfix_dl.so" "$src/fix_dl.c" -lfix_dep -ldl
+    for jni in fix_jni fix_jni_cover; do
+        clang --target=$target $common $thumb -I"$src" -Wall -Wextra -Wl,-soname,lib$jni.so \
+            -o "$d/lib$jni.so" "$src/$jni.c"
+    done
 }
 
 build arm64-v8a aarch64-linux-android21 lib64

@@ -11,9 +11,11 @@
 //! assert_eq!(android.call_symbol(libc, "strlen", &[s]).unwrap(), 5);
 //! ```
 
+mod logcat;
 mod process;
 mod properties;
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -22,11 +24,14 @@ use rustidbg_core::{Arch, Emulator, EmulatorConfig, Error, Result};
 use rustidbg_elf::{
     dl, load_library, symbol_address, DirResolver, LibraryFile, Linker, ModuleId, SharedLinker,
 };
+use rustidbg_jni::{JValue, JniError, JniResult, Vm};
 use rustidbg_linux::{Linux, LinuxConfig};
 use rustidbg_unicorn::UnicornBackend;
 
+pub use logcat::{LogLine, Logcat};
 pub use process::ProcessInfo;
 pub use properties::{default_properties, PropertyArea, PropertyError};
+pub use rustidbg_jni as jni;
 
 /// Directory holding the bundled Bionic libraries (AOSP 6.0, SDK 23).
 pub fn bundled_libs_dir(arch: Arch) -> PathBuf {
@@ -85,7 +90,10 @@ pub struct AndroidEmulator {
     pub linker: SharedLinker,
     pub linux: Rc<Linux>,
     pub process: ProcessInfo,
+    /// Messages logged through `liblog`.
+    pub logcat: Logcat,
     libc: ModuleId,
+    vm: Option<Rc<Vm>>,
 }
 
 impl AndroidEmulator {
@@ -145,6 +153,8 @@ impl AndroidEmulator {
         linker.set_init_args(process.argc, process.argv, process.envp);
         let linker = linker.shared();
         dl::install(&mut emu, &linker)?;
+        let logcat: Logcat = Rc::new(RefCell::new(Vec::new()));
+        logcat::install(&mut emu, &linker, &logcat)?;
 
         let libc = load_library(&linker, &mut emu, "libc.so", true)?;
         Ok(Self {
@@ -152,7 +162,9 @@ impl AndroidEmulator {
             linker,
             linux,
             process,
+            logcat,
             libc,
+            vm: None,
         })
     }
 
@@ -247,6 +259,56 @@ impl AndroidEmulator {
         Ok(self.emu.read_u32(self.process.errno_addr)? as i32)
     }
 
+    /// The Java VM, created on first use. Native method symbols are looked up
+    /// in all loaded libraries.
+    pub fn vm(&mut self) -> Result<Rc<Vm>> {
+        if let Some(vm) = &self.vm {
+            return Ok(vm.clone());
+        }
+        let vm = Vm::new(&mut self.emu)?;
+        let linker = self.linker.clone();
+        vm.set_symbol_resolver(move |emu, name| {
+            let ids: Vec<ModuleId> = linker.borrow().modules().map(|m| m.id).collect();
+            ids.into_iter()
+                .find_map(|id| symbol_address(&linker, emu, id, name).ok().flatten())
+        });
+        self.vm = Some(vm.clone());
+        Ok(vm)
+    }
+
+    /// Load an app library from a host file and run its `JNI_OnLoad`, if any.
+    /// Returns the module and the JNI version `JNI_OnLoad` reported.
+    pub fn load_jni_library(
+        &mut self,
+        host_path: impl AsRef<Path>,
+    ) -> Result<(ModuleId, Option<i32>)> {
+        let id = self.load_library_file(host_path)?;
+        let vm = self.vm()?;
+        let onload = symbol_address(&self.linker, &mut self.emu, id, "JNI_OnLoad")?;
+        let version = match onload {
+            Some(addr) => Some(vm.call_jni_onload(&mut self.emu, addr).map_err(jni_error)?),
+            None => None,
+        };
+        Ok((id, version))
+    }
+
+    /// Call a static native method, as Java would.
+    pub fn call_static(
+        &mut self,
+        class: &str,
+        name: &str,
+        sig: &str,
+        args: &[JValue],
+    ) -> JniResult<JValue> {
+        let vm = self.vm()?;
+        vm.call_static(&mut self.emu, class, name, sig, args)
+    }
+
+    /// Log messages formatted as `P/tag: message`.
+    pub fn logcat_lines(&self) -> Vec<String> {
+        self.logcat.borrow().iter().map(|l| l.to_string()).collect()
+    }
+
     /// Read a system property through Bionic's `__system_property_get`.
     pub fn property(&mut self, name: &str) -> Result<Option<String>> {
         let n = self.new_cstring(name)?;
@@ -266,5 +328,12 @@ impl AndroidEmulator {
     /// Everything the guest wrote to stderr.
     pub fn stderr(&self) -> String {
         String::from_utf8_lossy(&self.linux.stderr()).into_owned()
+    }
+}
+
+fn jni_error(e: JniError) -> Error {
+    match e {
+        JniError::Emu(e) => e,
+        e => Error::Other(e.to_string()),
     }
 }

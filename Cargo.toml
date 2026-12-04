@@ -5,6 +5,7 @@ members = [
     "crates/rustidbg-unicorn",
     "crates/rustidbg-elf",
     "crates/rustidbg-linux",
+    "crates/rustidbg-jni",
     "crates/rustidbg-android",
 ]
 
@@ -20,6 +21,7 @@ rustidbg-core = { path = "crates/rustidbg-core" }
 rustidbg-unicorn = { path = "crates/rustidbg-unicorn" }
 rustidbg-elf = { path = "crates/rustidbg-elf" }
 rustidbg-linux = { path = "crates/rustidbg-linux" }
+rustidbg-jni = { path = "crates/rustidbg-jni" }
 rustidbg-android = { path = "crates/rustidbg-android" }
 thiserror = "2"
 log = "0.4"

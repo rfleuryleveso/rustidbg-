@@ -78,6 +78,9 @@ pub enum Reg {
     Cpsr,
     /// User-space thread pointer: `TPIDRURO` (`c13_c0_3`) on ARM32, `TPIDR_EL0` on ARM64.
     Tls,
+    /// 64-bit floating-point register: `d0..d31` (VFP on ARM32, low half of
+    /// `v0..v31` on ARM64).
+    D(u8),
 }
 
 /// The Thumb state bit in the ARM32 `CPSR`.

@@ -1,0 +1,15 @@
+[package]
+name = "rustidbg-jni"
+description = "Fake Java VM for rustidbg: the complete JNIEnv and JavaVM interfaces"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rustidbg-core.workspace = true
+log.workspace = true
+
+[dev-dependencies]
+rustidbg-unicorn.workspace = true

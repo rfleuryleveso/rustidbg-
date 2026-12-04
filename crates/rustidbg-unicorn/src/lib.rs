@@ -106,6 +106,8 @@ impl UnicornBackend {
                 Reg::Pc => RegisterARM64::PC as i32,
                 Reg::Cpsr => RegisterARM64::NZCV as i32,
                 Reg::Tls => RegisterARM64::TPIDR_EL0 as i32,
+                Reg::D(n @ 0..=31) => RegisterARM64::D0 as i32 + n as i32,
+                Reg::D(_) => return Err(bad()),
             },
             Arch::Arm32 => match reg {
                 Reg::X(n @ 0..=12) => RegisterARM::R0 as i32 + n as i32,
@@ -115,6 +117,8 @@ impl UnicornBackend {
                 Reg::X(_) => return Err(bad()),
                 Reg::Cpsr => RegisterARM::CPSR as i32,
                 Reg::Tls => RegisterARM::C13_C0_3 as i32,
+                Reg::D(n @ 0..=31) => RegisterARM::D0 as i32 + n as i32,
+                Reg::D(_) => return Err(bad()),
             },
         })
     }

@@ -385,3 +385,73 @@ fn invalid_register_is_rejected() {
     let e = emu(Arch::Arm64);
     assert!(e.reg(Reg::X(31)).is_err());
 }
+
+// ---------------------------------------------------- typed calls (both ABIs)
+
+#[test]
+fn typed_call_mixed_fp_arguments() {
+    use rustidbg_core::Arg;
+    for (arch, code) in [(Arch::Arm64, A64_MIXED_FP), (Arch::Arm32, ARM_MIXED_FP)] {
+        let mut e = emu(arch);
+        let f = load(&mut e, 0, code);
+        // f(int a, double b, long long c, float d) = a + b + c + d
+        let r = e
+            .call_args(
+                f,
+                &[
+                    Arg::Int(3),
+                    Arg::Double(0.25),
+                    Arg::Long(40),
+                    Arg::Float(1.5),
+                ],
+            )
+            .unwrap();
+        assert_eq!(r.double(), 44.75, "{arch:?}");
+    }
+}
+
+#[test]
+fn arg_cursor_reads_what_call_args_passes() {
+    use rustidbg_core::{Arg, ArgCursor};
+    for arch in [Arch::Arm64, Arch::Arm32] {
+        let mut e = emu(arch);
+        let seen = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let s = seen.clone();
+        let cb = e
+            .register_callback("typed", move |emu| {
+                let mut c = ArgCursor::new(emu)?;
+                let mut v = s.borrow_mut();
+                v.push(c.int(emu)? as f64);
+                v.push(c.double(emu)?);
+                v.push(c.long(emu)? as f64);
+                v.push(c.float(emu)? as f64);
+                for _ in 0..9 {
+                    v.push(c.long(emu)? as f64);
+                    v.push(c.double(emu)?);
+                }
+                v.push(c.int(emu)? as f64);
+                emu.double_ret(-2.5)
+            })
+            .unwrap();
+        let mut args = vec![
+            Arg::Int(1),
+            Arg::Double(2.5),
+            Arg::Long(1 << 40),
+            Arg::Float(0.5),
+        ];
+        for i in 0..9u64 {
+            args.push(Arg::Long(100 + i));
+            args.push(Arg::Double(i as f64 + 0.125));
+        }
+        args.push(Arg::Int(7));
+        let r = e.call_args(cb, &args).unwrap();
+        assert_eq!(r.double(), -2.5, "{arch:?}");
+        let mut want = vec![1.0, 2.5, (1u64 << 40) as f64, 0.5];
+        for i in 0..9u64 {
+            want.push((100 + i) as f64);
+            want.push(i as f64 + 0.125);
+        }
+        want.push(7.0);
+        assert_eq!(*seen.borrow(), want, "{arch:?}");
+    }
+}

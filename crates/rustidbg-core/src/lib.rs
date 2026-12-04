@@ -9,12 +9,14 @@
 //! * host callbacks callable from the guest ([`Emulator::register_callback`]);
 //! * syscall dispatch to a pluggable [`SyscallHandler`].
 
+pub mod abi;
 pub mod arch;
 pub mod backend;
 pub mod emulator;
 pub mod error;
 pub mod memory;
 
+pub use abi::{Arg, ArgCursor, Ret, VaList};
 pub use arch::{Arch, Reg};
 pub use backend::{Backend, StopReason};
 pub use emulator::{CpuSnapshot, Emulator, EmulatorConfig, HostFn, SyscallHandler};

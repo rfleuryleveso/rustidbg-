@@ -377,6 +377,7 @@ dependencies = [
  "log",
  "rustidbg-core",
  "rustidbg-elf",
+ "rustidbg-jni",
  "rustidbg-linux",
  "rustidbg-unicorn",
 ]
@@ -397,6 +398,15 @@ dependencies = [
  "rustidbg-core",
  "rustidbg-unicorn",
  "thiserror",
+]
+
+[[package]]
+name = "rustidbg-jni"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "rustidbg-core",
+ "rustidbg-unicorn",
 ]
 
 [[package]]

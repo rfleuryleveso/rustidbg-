@@ -12,7 +12,7 @@
 //!    unless the mount is writable. A writable mount writes data back on
 //!    `fsync` and `close`.
 //!
-//! `/proc` is synthesized by [`crate::procfs`] and is not part of this tree.
+//! `/proc` is synthesized separately (see [`crate::maps`]) and is not part of this tree.
 //! All paths given to [`Vfs`] are absolute and normalized (see [`normalize`]).
 
 use std::cell::RefCell;

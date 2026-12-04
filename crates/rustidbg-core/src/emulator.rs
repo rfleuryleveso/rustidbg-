@@ -14,6 +14,7 @@
 
 use std::rc::Rc;
 
+use crate::abi::{Arg, Ret};
 use crate::arch::{Arch, Reg, CPSR_T};
 use crate::backend::{Backend, StopReason, INTNO_SVC};
 use crate::memory::{page_ceil, MemoryMap, Perm, Region, PAGE_SIZE};
@@ -531,6 +532,14 @@ impl Emulator {
 
     /// Like [`call`](Self::call), but on ARM32 returns `r1:r0` as a 64-bit value.
     pub fn call64(&mut self, addr: u64, args: &[u64]) -> Result<u64> {
+        let args: Vec<Arg> = args.iter().map(|&a| Arg::Int(a)).collect();
+        Ok(self.call_args(addr, &args)?.long())
+    }
+
+    /// Call the guest function at `addr` with typed arguments, placed by the
+    /// procedure call standard (see [`crate::abi`]). The result gives access
+    /// to integer and floating-point return registers.
+    pub fn call_args(&mut self, addr: u64, args: &[Arg]) -> Result<Ret> {
         let saved = if self.depth > 0 {
             Some(self.snapshot()?)
         } else {
@@ -544,9 +553,7 @@ impl Emulator {
         result
     }
 
-    fn call_inner(&mut self, addr: u64, args: &[u64]) -> Result<u64> {
-        let ptr = self.ptr_size();
-        let nreg = self.arch.reg_args();
+    fn call_inner(&mut self, addr: u64, args: &[Arg]) -> Result<Ret> {
         let top = if self.depth > 0 {
             // Stay below the interrupted frame. ARM64 has no red zone, but a
             // margin costs nothing and protects sloppy code.
@@ -554,14 +561,12 @@ impl Emulator {
         } else {
             self.stack_top
         };
-        let stack_args = args.get(nreg..).unwrap_or(&[]);
-        let mut sp = top - stack_args.len() as u64 * ptr;
+        let layout = crate::abi::layout(self.arch, args);
+        let mut sp = top - layout.stack.len() as u64;
         sp &= !(self.arch.stack_align() - 1);
-        for (i, &a) in stack_args.iter().enumerate() {
-            self.write_ptr(sp + i as u64 * ptr, a)?;
-        }
-        for (i, &a) in args.iter().take(nreg).enumerate() {
-            self.set_reg(Reg::X(i as u8), a)?;
+        self.write_bytes(sp, &layout.stack)?;
+        for &(r, v) in &layout.regs {
+            self.set_reg(r, v)?;
         }
         self.set_reg(Reg::Sp, sp)?;
         self.set_reg(Reg::Lr, RETURN_SENTINEL)?;
@@ -570,11 +575,7 @@ impl Emulator {
         let r = self.run(addr, RETURN_SENTINEL);
         self.depth -= 1;
         r?;
-
-        match self.arch {
-            Arch::Arm64 => self.reg(Reg::X(0)),
-            Arch::Arm32 => Ok(self.reg(Reg::X(0))? | (self.reg(Reg::X(1))? << 32)),
-        }
+        crate::abi::read_ret(self)
     }
 
     /// Run from `begin` until the program counter reaches `until`, dispatching

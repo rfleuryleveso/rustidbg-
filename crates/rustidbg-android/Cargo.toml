@@ -12,6 +12,7 @@ rustidbg-core.workspace = true
 rustidbg-unicorn.workspace = true
 rustidbg-elf.workspace = true
 rustidbg-linux.workspace = true
+rustidbg-jni.workspace = true
 log.workspace = true
 
 [dev-dependencies]
