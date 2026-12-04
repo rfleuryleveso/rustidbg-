@@ -273,14 +273,16 @@ impl MemoryMap {
         Ok(())
     }
 
-    /// Rename every region fully contained in `[start, start+size)`.
+    /// Rename the mapped parts of `[start, start+size)`, splitting regions at
+    /// the edges (as `prctl(PR_SET_VMA_ANON_NAME)` does).
     pub fn rename(&mut self, start: u64, size: u64, name: &str) {
-        let end = start.saturating_add(size);
-        let keys: Vec<u64> = self
-            .overlapping(start, end)
-            .filter(|r| r.start >= start && r.end <= end)
-            .map(|r| r.start)
-            .collect();
+        let Ok(end) = check_range(page_floor(start), page_ceil(size)) else {
+            return;
+        };
+        let start = page_floor(start);
+        self.split_at(start);
+        self.split_at(end);
+        let keys: Vec<u64> = self.overlapping(start, end).map(|r| r.start).collect();
         for k in keys {
             self.regions.get_mut(&k).unwrap().name = name.to_string();
         }
@@ -443,12 +445,19 @@ mod tests {
     }
 
     #[test]
-    fn rename_only_whole_regions() {
+    fn rename_splits_regions() {
         let mut m = MemoryMap::new();
-        m.insert(0, P, Perm::RW, "a").unwrap();
-        m.insert(P, P, Perm::RW, "b").unwrap();
-        m.rename(0, P, "renamed");
-        assert_eq!(m.find(0).unwrap().name, "renamed");
-        assert_eq!(m.find(P).unwrap().name, "b");
+        m.insert(0, 4 * P, Perm::RW, "a").unwrap();
+        m.insert(4 * P, P, Perm::RW, "b").unwrap();
+        m.rename(P, 2 * P, "renamed");
+        let names: Vec<_> = m.iter().map(|r| (r.start, r.name.as_str())).collect();
+        assert_eq!(
+            names,
+            vec![(0, "a"), (P, "renamed"), (3 * P, "a"), (4 * P, "b")]
+        );
+        // Unmapped ranges and empty sizes are ignored.
+        m.rename(10 * P, P, "x");
+        m.rename(0, 0, "x");
+        assert_eq!(m.len(), 4);
     }
 }

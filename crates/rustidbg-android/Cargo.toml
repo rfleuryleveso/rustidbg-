@@ -1,0 +1,18 @@
+[package]
+name = "rustidbg-android"
+description = "Android process emulation for rustidbg: Bionic libraries, process setup, high-level API"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rustidbg-core.workspace = true
+rustidbg-unicorn.workspace = true
+rustidbg-elf.workspace = true
+rustidbg-linux.workspace = true
+log.workspace = true
+
+[dev-dependencies]
+env_logger.workspace = true

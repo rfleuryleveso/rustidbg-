@@ -265,6 +265,11 @@ impl Emulator {
         Ok(())
     }
 
+    /// Rename the mapped parts of a range, as shown in `/proc/self/maps`.
+    pub fn rename_region(&mut self, addr: u64, size: u64, name: &str) {
+        self.memory.rename(addr, size, name);
+    }
+
     /// The region containing `addr`.
     pub fn region(&self, addr: u64) -> Option<&Region> {
         self.memory.find(addr)

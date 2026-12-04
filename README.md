@@ -13,9 +13,10 @@ The goal is to match unidbg's core use case and do better on three points:
 * **Test coverage.** Per-syscall and per-JNI-function tests on both ABIs,
   line coverage in CI, and a generated coverage matrix.
 
-> Status: **milestone 1 of 6.** The CPU core works: memory management, guest
-> calls, host callbacks and syscall dispatch on ARM64, ARM and Thumb. The ELF
-> loader, the Linux layer and JNI come next. See [docs/ROADMAP.md](docs/ROADMAP.md).
+> Status: **milestone 2 of 6.** Bionic's own `libc.so` (Android 6.0) loads and
+> initializes on ARM64 and ARM32, and library code can call `printf`, `malloc`,
+> `qsort`, `dlopen` and so on. The full syscall layer and virtual filesystem, JNI,
+> and threads come next. See [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Workspace
 
@@ -23,12 +24,27 @@ The goal is to match unidbg's core use case and do better on three points:
 |---|---|
 | `rustidbg-core` | `Backend` trait, `Emulator` (address space, guest calls, host callbacks, syscall dispatch), `MemoryMap` |
 | `rustidbg-unicorn` | Unicorn 2 backend (ARMv7-A Cortex-A15 and ARMv8-A, FP/SIMD enabled) |
+| `rustidbg-elf` | ELF parser and Bionic-compatible dynamic linker: REL/RELA, Android packed relocations (APS2), RELR, IFUNC/IRELATIVE, GNU and SysV hash, symbol versions, RELRO, constructor ordering, load rollback; host `libdl` (`dlopen`, `dlsym`, `dladdr`, `dl_iterate_phdr`, `dl_unwind_find_exidx`, ...) |
+| `rustidbg-linux` | Syscall layer with tables generated from Linux 6.12 for both ABIs, and per-syscall statistics that include unimplemented calls |
+| `rustidbg-android` | `AndroidEmulator`: process setup (TLS, `KernelArgumentBlock`, auxv), bundled Bionic SDK 23 libraries, high-level API |
 
-Planned: `rustidbg-elf` (loader + linker), `rustidbg-linux` (syscalls, VFS,
-threads, signals), `rustidbg-jni` (fake JVM), `rustidbg-android` (Bionic libraries,
-system properties), `rustidbg-cli`.
+Planned: `rustidbg-jni` (fake JVM) and `rustidbg-cli`.
 
 ## Example
+
+```rust
+use rustidbg_android::{AndroidConfig, AndroidEmulator};
+use rustidbg_core::Arch;
+
+let mut android = AndroidEmulator::new(AndroidConfig::new(Arch::Arm64))?;
+let lib = android.load_library_file("libnative.so")?; // deps resolved, constructors run
+let s = android.new_cstring("hello")?;
+let libc = android.libc();
+assert_eq!(android.call_symbol(libc, "strlen", &[s])?, 5);
+let r = android.call_symbol(lib, "some_exported_function", &[1, 2])?;
+```
+
+The CPU core can also be used on its own:
 
 ```rust
 use rustidbg_core::{Arch, Emulator, EmulatorConfig, Perm};
@@ -62,8 +78,14 @@ Requirements: a Rust toolchain (1.80+), CMake and a C compiler (to build Unicorn
 cargo test --workspace
 ```
 
-`tools/asm-blob.sh` regenerates the hand-assembled test blobs. It needs clang
-and llvm-objcopy.
+Helper scripts in `tools/`:
+
+* `asm-blob.sh` regenerates the hand-assembled test blobs (clang, llvm-objcopy).
+* `build-fixtures.sh` rebuilds the freestanding ELF test libraries (clang, lld; no NDK needed).
+* `gen-syscalls.py` regenerates the syscall number tables from the kernel's `syscall.tbl`.
+
+The bundled Bionic libraries are described in
+[crates/rustidbg-android/libs/NOTICE.md](crates/rustidbg-android/libs/NOTICE.md).
 
 ## License
 
