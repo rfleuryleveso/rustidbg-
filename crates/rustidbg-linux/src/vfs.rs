@@ -669,6 +669,17 @@ impl Vfs {
         Ok(f)
     }
 
+    /// Create a socket inode (what `bind` on a unix socket path makes). The
+    /// parent must exist.
+    pub fn create_socket(&mut self, path: &str, perm: u32) -> Result<(), Errno> {
+        self.check_parent_dir(path)?;
+        let m = self.meta(S_IFSOCK | (perm & 0o7777), self.uid, self.gid);
+        let f = Rc::new(RefCell::new(FileData::new(Vec::new(), m)));
+        self.overlay
+            .insert(path.to_string(), Entry::Node(Node::File(f)));
+        Ok(())
+    }
+
     /// Load a file into memory so it can be read or written. Host files are
     /// cached in the overlay, so later opens share the same contents.
     pub fn materialize(&mut self, path: &str, node: &Node) -> Result<FileRef, Errno> {

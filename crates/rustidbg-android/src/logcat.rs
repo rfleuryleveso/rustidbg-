@@ -100,7 +100,7 @@ fn cstr(emu: &Emulator, p: u64) -> Result<String> {
     Ok(String::from_utf8_lossy(&emu.read_cstr(p, 4096)?).into_owned())
 }
 
-fn push(log: &Logcat, priority: u32, tag: String, message: String) {
+pub(crate) fn push(log: &Logcat, priority: u32, tag: String, message: String) {
     let line = LogLine {
         priority,
         tag,

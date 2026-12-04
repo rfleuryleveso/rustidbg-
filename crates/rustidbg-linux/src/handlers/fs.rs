@@ -250,24 +250,26 @@ fn read_from(c: &mut Ctx, f: &OpenFileRef, len: usize, at: Option<u64>) -> Resul
         FileKind::PipeRead(pipe) => {
             let mut p = pipe.borrow_mut();
             if p.data.is_empty() {
-                if p.writers > 0 {
-                    // Block until another thread writes, unless nobody else
-                    // could ever write.
-                    if f.flags & O_NONBLOCK != 0 || c.k.sched.live() < 2 {
-                        return Err(Errno::EAGAIN);
-                    }
-                    let w = crate::sched::Wait::Pipe(Rc::downgrade(pipe));
-                    drop(p);
-                    drop(f);
-                    crate::sched::block_restart(c, w, None)?;
-                    return Ok(Vec::new());
-                }
-                return Ok(Vec::new());
+                // Would block while a writer exists; end of file otherwise.
+                return if p.writers > 0 {
+                    Err(Errno::EAGAIN)
+                } else {
+                    Ok(Vec::new())
+                };
             }
             let n = len.min(p.data.len());
+            p.seq += 1;
             p.data.drain(..n).collect()
         }
-        FileKind::PipeWrite(_) => return Err(Errno::EBADF),
+        FileKind::PipeWrite(_) | FileKind::Epoll(_) => return Err(Errno::EBADF),
+        FileKind::EventFd(_) | FileKind::TimerFd(_) | FileKind::SignalFd(_) => {
+            return crate::io::read_special(c, &f, len)
+        }
+        FileKind::Socket(s) => {
+            let s = s.clone();
+            drop(f);
+            return crate::net::read_socket(&s, len);
+        }
     };
     if at.is_none() && matches!(f.kind, FileKind::Regular(_)) {
         f.pos = pos + out.len() as u64;
@@ -314,7 +316,9 @@ fn write_to(c: &mut Ctx, f: &OpenFileRef, data: &[u8], at: Option<u64>) -> SysRe
         FileKind::PipeWrite(p) => {
             let mut p = p.borrow_mut();
             if p.readers == 0 {
-                return Err(Errno::EPIPE);
+                drop(p);
+                drop(f);
+                return broken_pipe(c);
             }
             let room = PIPE_CAPACITY.saturating_sub(p.data.len());
             if room == 0 {
@@ -322,15 +326,51 @@ fn write_to(c: &mut Ctx, f: &OpenFileRef, data: &[u8], at: Option<u64>) -> SysRe
             }
             let take = data.len().min(room);
             p.data.extend(&data[..take]);
+            p.seq += 1;
             Ok(take as u64)
         }
-        FileKind::PipeRead(_) => Err(Errno::EBADF),
+        FileKind::EventFd(e) => crate::io::write_eventfd(e, data),
+        FileKind::PipeRead(_) | FileKind::Epoll(_) => Err(Errno::EBADF),
+        FileKind::TimerFd(_) | FileKind::SignalFd(_) => Err(Errno::EINVAL),
+        FileKind::Socket(s) => {
+            let s = s.clone();
+            drop(f);
+            crate::net::write_socket(c, &s, data)
+        }
+    }
+}
+
+/// A write to a pipe with no reader: `SIGPIPE`, then `EPIPE`.
+fn broken_pipe(c: &mut Ctx) -> SysResult {
+    let info = crate::signal::SigInfo {
+        signo: crate::signal::SIGPIPE,
+        pid: c.k.config.pid,
+        uid: c.k.config.uid,
+        ..Default::default()
+    };
+    let tid = c.k.sched.current;
+    crate::signal::post_thread(c.emu, c.k, tid, info).map_err(|_| Errno::EPIPE)?;
+    Err(Errno::EPIPE)
+}
+
+/// Retry a read or write that would block: `EAGAIN` for a non-blocking
+/// descriptor, otherwise the thread waits and the syscall runs again.
+fn blocking(c: &mut Ctx, f: &OpenFileRef, r: SysResult) -> SysResult {
+    match r {
+        Err(Errno::EAGAIN) if crate::io::can_block(&f.borrow()) => {
+            let nb = f.borrow().flags & O_NONBLOCK != 0;
+            crate::io::wait_io(c, nb)
+        }
+        r => r,
     }
 }
 
 pub(crate) fn read(c: &mut Ctx, fd: u64, buf: u64, len: u64) -> SysResult {
     let f = c.k.fds.get(int(fd))?;
-    let data = read_from(c, &f, len.min(0x7fff_f000) as usize, None)?;
+    let data = match read_from(c, &f, len.min(0x7fff_f000) as usize, None) {
+        Ok(d) => d,
+        Err(e) => return blocking(c, &f, Err(e)),
+    };
     c.emu.write_bytes(buf, &data).map_err(fault)?;
     Ok(data.len() as u64)
 }
@@ -341,13 +381,14 @@ pub(crate) fn write(c: &mut Ctx, fd: u64, buf: u64, len: u64) -> SysResult {
         .emu
         .read_bytes(buf, len.min(0x7fff_f000) as usize)
         .map_err(fault)?;
-    write_to(c, &f, &data, None)
+    let r = write_to(c, &f, &data, None);
+    blocking(c, &f, r)
 }
 
 fn check_seekable(f: &OpenFileRef) -> Result<(), Errno> {
     match f.borrow().kind {
-        FileKind::PipeRead(_) | FileKind::PipeWrite(_) => Err(Errno::ESPIPE),
-        _ => Ok(()),
+        FileKind::Regular(_) | FileKind::Directory(_) | FileKind::Device(_) => Ok(()),
+        _ => Err(Errno::ESPIPE),
     }
 }
 
@@ -393,7 +434,10 @@ pub(crate) fn readv(c: &mut Ctx, fd: u64, iov: u64, cnt: u64, off: Option<u64>) 
     }
     let vecs = iovecs(c, iov, cnt)?;
     let total: u64 = vecs.iter().map(|v| v.1).sum();
-    let data = read_from(c, &f, total as usize, off)?;
+    let data = match read_from(c, &f, total as usize, off) {
+        Ok(d) => d,
+        Err(e) => return blocking(c, &f, Err(e)),
+    };
     let mut done = 0usize;
     for (base, len) in vecs {
         if done >= data.len() {
@@ -417,7 +461,8 @@ pub(crate) fn writev(c: &mut Ctx, fd: u64, iov: u64, cnt: u64, off: Option<u64>)
     for (base, len) in iovecs(c, iov, cnt)? {
         data.extend(c.emu.read_bytes(base, len as usize).map_err(fault)?);
     }
-    write_to(c, &f, &data, off)
+    let r = write_to(c, &f, &data, off);
+    blocking(c, &f, r)
 }
 
 const SEEK_SET: u64 = 0;
@@ -630,6 +675,7 @@ pub(crate) fn ioctl(c: &mut Ctx, fd: u64, req: u64, arg: u64) -> SysResult {
             let n = match &f.kind {
                 FileKind::Regular(d) => (d.borrow().data.len() as u64).saturating_sub(f.pos),
                 FileKind::PipeRead(p) => p.borrow().data.len() as u64,
+                FileKind::Socket(s) => s.borrow().readable_bytes() as u64,
                 FileKind::Device(Device::Stdin) => c.k.stdin.len() as u64,
                 FileKind::Directory(_) => return Err(Errno::ENOTTY),
                 _ => 0,
@@ -666,6 +712,18 @@ fn fd_stat(c: &mut Ctx, fd: i64) -> Result<(Meta, u64), Errno> {
                 dummy_meta(S_IFIFO | 0o600, Rc::as_ptr(p) as u64 & 0xff_ffff),
                 p.borrow().data.len() as u64,
             ),
+            FileKind::Socket(s) => {
+                let s = s.borrow();
+                let mut m = dummy_meta(vfs::S_IFSOCK | 0o777, s.ino);
+                m.uid = c.k.config.uid;
+                m.gid = c.k.config.gid;
+                K::Done(m, 0)
+            }
+            // Anonymous inodes: no file type bits, mode 0600.
+            FileKind::EventFd(_)
+            | FileKind::TimerFd(_)
+            | FileKind::SignalFd(_)
+            | FileKind::Epoll(_) => K::Done(dummy_meta(0o600, 1), 0),
         }
     };
     Ok(match k {

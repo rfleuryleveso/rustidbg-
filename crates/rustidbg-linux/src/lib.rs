@@ -9,11 +9,14 @@
 //! syscalls it needs.
 //!
 //! Threads, futexes, virtual time and signals are described in the
-//! [`sched`] and [`signal`] modules.
+//! [`sched`] and [`signal`] modules, I/O multiplexing in [`io`], sockets
+//! and the network in [`net`].
 
 pub mod errno;
 pub mod fd;
 mod handlers;
+pub mod io;
+pub mod net;
 mod procfs;
 pub mod sched;
 pub mod signal;
@@ -29,6 +32,7 @@ use rustidbg_core::{Arch, Emulator, Error, Fault, Reg, Result, SyscallHandler};
 
 pub use errno::Errno;
 pub use fd::FdTable;
+pub use net::{LogHook, Network, Offline, PropertyHook, RemoteStream, SockAddr, UnixAddr};
 pub use procfs::maps;
 pub use sched::Thread;
 pub use signal::{SigAction, SigInfo};
@@ -108,6 +112,8 @@ pub struct Kernel {
     /// Bytes the guest reads from fd 0.
     pub stdin: Vec<u8>,
     pub(crate) shared_maps: Vec<SharedMap>,
+    /// Sockets and the network.
+    pub net: net::Net,
     stats: BTreeMap<Sysno, SyscallStats>,
     unknown: BTreeMap<u32, u64>,
 }
@@ -173,6 +179,7 @@ impl Linux {
                 umask: 0o077,
                 stdin: Vec::new(),
                 shared_maps: Vec::new(),
+                net: net::Net::default(),
                 stats: BTreeMap::new(),
                 unknown: BTreeMap::new(),
             }),
@@ -215,7 +222,31 @@ impl Linux {
 
     /// Append bytes for the guest to read on fd 0.
     pub fn push_stdin(&self, data: &[u8]) {
-        self.kernel.borrow_mut().stdin.extend_from_slice(data);
+        let mut k = self.kernel.borrow_mut();
+        k.stdin.extend_from_slice(data);
+        k.sched.io_epoch += 1;
+    }
+
+    /// Set what lies beyond loopback (default: [`Offline`], every remote
+    /// address unreachable).
+    pub fn set_network(&self, network: impl Network + 'static) {
+        self.kernel.borrow_mut().net.network = Box::new(network);
+    }
+
+    /// Handle requests to `/dev/socket/property_service`.
+    pub fn set_property_hook(&self, hook: PropertyHook) {
+        self.kernel.borrow_mut().net.property_hook = Some(hook);
+    }
+
+    /// Receive messages written to `/dev/socket/logdw`.
+    pub fn set_log_hook(&self, hook: LogHook) {
+        self.kernel.borrow_mut().net.log_hook = Some(hook);
+    }
+
+    /// Set the action of a signal as if the process inherited it (an
+    /// Android app starts with `SIGPIPE` ignored, for example).
+    pub fn set_initial_sigaction(&self, sig: u32, action: SigAction) {
+        self.kernel.borrow_mut().sigactions.insert(sig, action);
     }
 
     /// Access the configuration.
@@ -340,6 +371,8 @@ impl SyscallHandler for Linux {
             drop(k);
             return set_result(emu, Err(Errno::ENOSYS));
         };
+        let resume = k.sched.cur_mut().restart_deadline.take();
+        k.sched.resume_deadline = resume;
         let mut ctx = Ctx {
             emu,
             k: &mut k,
@@ -366,6 +399,10 @@ impl SyscallHandler for Linux {
             log::debug!("{}({:x?}) = -{e}", sysno.name(), &args[..4]);
         } else {
             log::trace!("{}({:x?}) = {:#x}", sysno.name(), &args[..4], res.unwrap());
+        }
+        k.sched.resume_deadline = None;
+        if matches!(k.sched.cur().state, sched::State::Runnable) && may_change_io(sysno) {
+            k.sched.io_epoch += 1;
         }
         if std::mem::take(&mut k.sched.no_result) {
             // The handler loaded the registers itself.
@@ -403,6 +440,39 @@ impl SyscallHandler for Linux {
         };
         signal::fault(emu, &mut k, fault)
     }
+}
+
+/// Could the syscall change the readiness of a file descriptor? Threads
+/// blocked on I/O are woken (and retry) after any syscall that could. The
+/// most frequent calls that cannot are left out.
+fn may_change_io(s: Sysno) -> bool {
+    use Sysno::*;
+    !matches!(
+        s,
+        clock_gettime
+            | clock_gettime64
+            | gettimeofday
+            | clock_getres
+            | getpid
+            | gettid
+            | getuid
+            | geteuid
+            | getuid32
+            | geteuid32
+            | sched_yield
+            | futex
+            | futex_time64
+            | nanosleep
+            | clock_nanosleep
+            | clock_nanosleep_time64
+            | rt_sigprocmask
+            | mmap
+            | mmap2
+            | munmap
+            | mprotect
+            | madvise
+            | getrandom
+    )
 }
 
 /// Reschedule if needed, then deliver signals to the thread that runs next.

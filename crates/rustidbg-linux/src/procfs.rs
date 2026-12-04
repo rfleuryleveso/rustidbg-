@@ -77,7 +77,9 @@ const PROC_FILES: &[&str] = &[
     "limits",
     "oom_score_adj",
     "wchan",
+    "net",
 ];
+const NET_FILES: &[&str] = &["tcp", "tcp6", "udp", "udp6", "unix"];
 const GLOBAL_FILES: &[&str] = &[
     "self",
     "thread-self",
@@ -90,6 +92,7 @@ const GLOBAL_FILES: &[&str] = &[
     "filesystems",
     "mounts",
     "sys",
+    "net",
 ];
 
 /// Split `/proc/...` into components with `self` and `thread-self` replaced.
@@ -138,6 +141,13 @@ pub(crate) fn lookup(emu: &Emulator, k: &Kernel, path: &str) -> Result<Node, Err
             "nodev\tsysfs\nnodev\ttmpfs\nnodev\tproc\n\text4\nnodev\tselinuxfs\n".into(),
         )),
         ["mounts"] => Ok(link(k, path, "self/mounts".into())),
+        ["net"] => Ok(link(k, path, "self/net".into())),
+        // `/proc/net` is a link to `self/net`; follow it for the files.
+        ["net", f] => Ok(file(
+            k,
+            path,
+            crate::net::proc_net(k, f).ok_or(Errno::ENOENT)?,
+        )),
         ["sys"] | ["sys", "kernel"] | ["sys", "kernel", "random"] | ["sys", "vm"] => {
             Ok(dir(k, path))
         }
@@ -207,6 +217,7 @@ pub(crate) fn list(emu: &Emulator, k: &Kernel, path: &str) -> Result<Vec<(String
             .into_iter()
             .map(|(fd, _)| (fd.to_string(), DT_REG))
             .collect(),
+        [p, "net"] | [p, "task", _, "net"] if *p == pid => typed(NET_FILES, &base),
         ["sys"] => vec![("kernel".into(), DT_DIR), ("vm".into(), DT_DIR)],
         ["sys", "kernel"] => {
             let mut v = typed(&["osrelease", "ostype", "hostname", "pid_max"], &base);
@@ -283,7 +294,9 @@ fn process(emu: &Emulator, k: &Kernel, path: &str, rest: &[&str]) -> Result<Node
         ),
         ["limits"] => file(k, path, limits()),
         ["oom_score_adj"] => file(k, path, "0\n".into()),
-        ["wchan"] => file(k, path, "0".into()),
+        ["wchan"] => file(k, path, wchan(k, tid).into()),
+        ["net"] => dir(k, path),
+        ["net", f] => file(k, path, crate::net::proc_net(k, f).ok_or(Errno::ENOENT)?),
         _ => return Err(Errno::ENOENT),
     })
 }
@@ -371,12 +384,12 @@ fn status(emu: &Emulator, k: &Kernel, comm: &str, tid: u32) -> String {
     let c = &k.config;
     let vm_kb = total_mapped(emu) / 1024;
     format!(
-        "Name:\t{comm}\nUmask:\t{:04o}\nState:\tR (running)\nTgid:\t{pid}\nNgid:\t0\nPid:\t{tid}\nPPid:\t{ppid}\n\
+        "Name:\t{comm}\nUmask:\t{:04o}\nState:\t{state}\nTgid:\t{pid}\nNgid:\t0\nPid:\t{tid}\nPPid:\t{ppid}\n\
 TracerPid:\t0\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\nGid:\t{gid}\t{gid}\t{gid}\t{gid}\nFDSize:\t64\n\
 Groups:\t3003 9997 {gid}\nVmPeak:\t{vm_kb} kB\nVmSize:\t{vm_kb} kB\nVmLck:\t0 kB\nVmPin:\t0 kB\n\
 VmHWM:\t{rss} kB\nVmRSS:\t{rss} kB\nVmData:\t{data} kB\nVmStk:\t{stk} kB\nVmExe:\t20 kB\nVmLib:\t{lib} kB\n\
-VmPTE:\t200 kB\nVmSwap:\t0 kB\nThreads:\t{threads}\nSigQ:\t0/6517\nSigPnd:\t0000000000000000\n\
-ShdPnd:\t0000000000000000\nSigBlk:\t{mask:016x}\nSigIgn:\t0000000000001000\nSigCgt:\t{cgt:016x}\n\
+VmPTE:\t200 kB\nVmSwap:\t0 kB\nThreads:\t{threads}\nSigQ:\t{sigq}/6517\nSigPnd:\t{pnd:016x}\n\
+ShdPnd:\t0000000000000000\nSigBlk:\t{mask:016x}\nSigIgn:\t{ign:016x}\nSigCgt:\t{cgt:016x}\n\
 CapInh:\t0000000000000000\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\n\
 CapBnd:\t0000000000000000\nCapAmb:\t0000000000000000\nSeccomp:\t0\nCpus_allowed:\tf\n\
 Cpus_allowed_list:\t0-3\nMems_allowed:\t1\nMems_allowed_list:\t0\n\
@@ -392,7 +405,11 @@ voluntary_ctxt_switches:\t150\nnonvoluntary_ctxt_switches:\t37\n",
         lib = vm_kb / 2,
         threads = live_threads(k).count(),
         mask = thread_mask(k, tid),
-        cgt = k.sigactions.keys().fold(0u64, |a, s| a | (1u64 << (s - 1))),
+        cgt = caught(k),
+        ign = ignored(k),
+        state = state(k, tid).1,
+        pnd = pending(k, tid),
+        sigq = pending(k, tid).count_ones(),
     )
 }
 
@@ -402,14 +419,64 @@ fn stat(emu: &Emulator, k: &Kernel, comm: &str, tid: u32) -> String {
     let start = 1000;
     let utime = k.started.elapsed().as_millis() as u64 / 10;
     format!(
-        "{tid} ({comm}) R {ppid} {ppid} 0 0 -1 4194624 2000 0 0 0 {utime} 5 0 0 20 0 {threads} 0 {start} {vsize} {rss} \
+        "{tid} ({comm}) {state} {ppid} {pid} {pid} 0 -1 4194624 2000 0 0 0 {utime} 5 0 0 20 0 {threads} 0 {start} {vsize} {rss} \
 18446744073709551615 1 1 0 0 0 0 {mask} 4096 {cgt} 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
         ppid = c.ppid,
+        pid = c.pid,
+        state = state(k, tid).0,
         rss = vsize / 4096 / 3,
         threads = live_threads(k).count(),
         mask = thread_mask(k, tid),
-        cgt = k.sigactions.keys().fold(0u64, |a, s| a | (1u64 << (s - 1))),
+        cgt = caught(k),
     )
+}
+
+/// Signals with a handler (`SigCgt`).
+fn caught(k: &Kernel) -> u64 {
+    k.sigactions
+        .iter()
+        .filter(|(_, a)| a.handler > 1)
+        .fold(0, |m, (&s, _)| m | crate::signal::bit(s))
+}
+
+/// Signals set to `SIG_IGN` (`SigIgn`).
+fn ignored(k: &Kernel) -> u64 {
+    k.sigactions
+        .iter()
+        .filter(|(_, a)| a.handler == 1)
+        .fold(0, |m, (&s, _)| m | crate::signal::bit(s))
+}
+
+fn pending(k: &Kernel, tid: u32) -> u64 {
+    k.sched.threads.get(&tid).map_or(0, |t| {
+        t.pending.keys().fold(0, |m, &s| m | crate::signal::bit(s))
+    })
+}
+
+/// The scheduler state of a thread as `/proc` shows it: the running thread
+/// is `R`, a blocked one `S`.
+fn state(k: &Kernel, tid: u32) -> (char, &'static str) {
+    use crate::sched::State;
+    match k.sched.threads.get(&tid).map(|t| &t.state) {
+        Some(State::Blocked { .. }) => ('S', "S (sleeping)"),
+        Some(State::Exited) => ('Z', "Z (zombie)"),
+        _ => ('R', "R (running)"),
+    }
+}
+
+/// The kernel function a blocked thread sleeps in (`wchan`).
+fn wchan(k: &Kernel, tid: u32) -> &'static str {
+    use crate::sched::{State, Wait};
+    match k.sched.threads.get(&tid).map(|t| &t.state) {
+        Some(State::Blocked { wait, .. }) => match wait {
+            Wait::Futex { .. } => "futex_wait_queue_me",
+            Wait::Sleep { .. } => "hrtimer_nanosleep",
+            Wait::Io { .. } => "poll_schedule_timeout",
+            Wait::SigSuspend | Wait::Signals { .. } => "sigsuspend",
+            Wait::Host => "futex_wait_queue_me",
+        },
+        _ => "0",
+    }
 }
 
 fn cpuinfo(arch: Arch) -> String {

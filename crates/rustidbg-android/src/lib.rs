@@ -124,11 +124,20 @@ impl AndroidEmulator {
         let linux = Rc::new(Linux::new(linux_config));
         emu.set_syscall_handler(linux.clone());
         linux.install(&mut emu)?;
+        let area = PropertyArea::build(&config.properties)
+            .map_err(|e| Error::InvalidArgument(format!("system properties: {e:?}")))?;
+        let area = Rc::new(RefCell::new(area));
         {
-            let area = PropertyArea::build(&config.properties)
-                .map_err(|e| Error::InvalidArgument(format!("system properties: {e:?}")))?;
             let mut vfs = linux.vfs();
-            vfs.add_file_with_mode("/dev/__properties__", area.into_bytes(), 0o444);
+            vfs.add_file_with_mode(PROPERTIES_FILE, area.borrow().bytes().to_vec(), 0o444);
+            // The device's own sockets.
+            vfs.add_dir("/dev/socket");
+            for path in [
+                rustidbg_linux::net::PROPERTY_SERVICE,
+                rustidbg_linux::net::LOGDW,
+            ] {
+                let _ = vfs.create_socket(path, 0o666);
+            }
             vfs.mount(
                 &format!("/system/{}", lib_dir_name(arch)),
                 bundled_libs_dir(arch),
@@ -156,6 +165,7 @@ impl AndroidEmulator {
         dl::install(&mut emu, &linker)?;
         let logcat: Logcat = Rc::new(RefCell::new(Vec::new()));
         logcat::install(&mut emu, &linker, &logcat)?;
+        install_services(&linux, area, &logcat);
 
         let libc = load_library(&linker, &mut emu, "libc.so", true)?;
         Ok(Self {
@@ -338,6 +348,55 @@ impl AndroidEmulator {
     pub fn stderr(&self) -> String {
         String::from_utf8_lossy(&self.linux.stderr()).into_owned()
     }
+}
+
+/// Path of the property area file.
+const PROPERTIES_FILE: &str = "/dev/__properties__";
+
+/// What `init`, `logd` and `zygote` provide to an app process: the property
+/// service, the log daemon, and `SIGPIPE` ignored.
+fn install_services(linux: &Linux, area: Rc<RefCell<PropertyArea>>, log: &Logcat) {
+    linux.set_property_hook(Box::new(move |emu, vfs, name, value| {
+        let mut a = area.borrow_mut();
+        // init refuses to change read-only properties once set.
+        if name.starts_with("ro.") && a.get(name).is_some() {
+            log::info!("property service: refusing to change {name}");
+            return false;
+        }
+        if let Err(e) = a.add(name, value) {
+            log::info!("property service: {name}={value}: {e:?}");
+            return false;
+        }
+        // The area is shared memory: update the file and every mapping.
+        let bytes = a.bytes();
+        if let Ok(rustidbg_linux::vfs::Node::File(f)) = vfs.lookup(PROPERTIES_FILE) {
+            f.borrow_mut().data = bytes.to_vec();
+        }
+        let regions: Vec<(u64, u64)> = emu
+            .memory()
+            .iter()
+            .filter(|r| r.name == PROPERTIES_FILE)
+            .map(|r| (r.start, r.size()))
+            .collect();
+        for (start, size) in regions {
+            let n = (size as usize).min(bytes.len());
+            if let Err(e) = emu.write_bytes(start, &bytes[..n]) {
+                log::warn!("property area update at {start:#x}: {e}");
+            }
+        }
+        true
+    }));
+    let log = log.clone();
+    linux.set_log_hook(Box::new(move |prio, tag, msg| {
+        logcat::push(&log, prio, tag.to_string(), msg.to_string());
+    }));
+    linux.set_initial_sigaction(
+        rustidbg_linux::signal::SIGPIPE,
+        rustidbg_linux::SigAction {
+            handler: 1, // SIG_IGN
+            ..Default::default()
+        },
+    );
 }
 
 fn jni_error(e: JniError) -> Error {

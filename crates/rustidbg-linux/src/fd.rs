@@ -17,6 +17,8 @@ pub struct Pipe {
     pub data: VecDeque<u8>,
     pub readers: usize,
     pub writers: usize,
+    /// Bumped by every write, for edge-triggered `epoll`.
+    pub seq: u64,
 }
 
 /// Default pipe capacity (Linux: 16 pages).
@@ -31,6 +33,16 @@ pub enum FileKind {
     Device(Device),
     PipeRead(Rc<RefCell<Pipe>>),
     PipeWrite(Rc<RefCell<Pipe>>),
+    /// `eventfd`.
+    EventFd(Rc<RefCell<crate::io::EventFd>>),
+    /// `timerfd_create`.
+    TimerFd(Rc<RefCell<crate::io::TimerFd>>),
+    /// `signalfd`: the signals it reads.
+    SignalFd(u64),
+    /// `epoll_create`.
+    Epoll(Rc<RefCell<crate::io::Epoll>>),
+    /// `socket`, `socketpair`, `accept`.
+    Socket(Rc<RefCell<crate::net::Socket>>),
 }
 
 /// An open file description.
@@ -185,6 +197,11 @@ pub fn describe(f: &OpenFile) -> String {
         FileKind::PipeRead(p) | FileKind::PipeWrite(p) => {
             format!("pipe:[{}]", Rc::as_ptr(p) as usize & 0xff_ffff)
         }
+        FileKind::Socket(s) => format!("socket:[{}]", s.borrow().ino),
+        FileKind::EventFd(_) => "anon_inode:[eventfd]".into(),
+        FileKind::TimerFd(_) => "anon_inode:[timerfd]".into(),
+        FileKind::SignalFd(_) => "anon_inode:[signalfd]".into(),
+        FileKind::Epoll(_) => "anon_inode:[eventpoll]".into(),
         _ => f.path.clone(),
     }
 }

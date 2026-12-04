@@ -224,7 +224,16 @@ impl PropertyArea {
             self.set_u32(cur + 4, info);
         }
         let at = HEADER + info as usize;
-        self.set_u32(info, (value.len() as u32) << 24);
+        // init bumps the low 24 bits by 2 per update (odd while writing).
+        let counter = (self.u32_at(info) & 0xff_ffff).wrapping_add(2) & 0xff_fffe;
+        let counter = if counter == 2 && self.u32_at(info) == 0 {
+            0
+        } else {
+            counter
+        };
+        self.set_u32(info, ((value.len() as u32) << 24) | counter);
+        let serial = u32::from_le_bytes(self.buf[4..8].try_into().unwrap()).wrapping_add(1);
+        self.put(4, serial.to_le_bytes());
         self.buf[at + 4..at + 4 + PROP_VALUE_MAX].fill(0);
         self.buf[at + 4..at + 4 + value.len()].copy_from_slice(value.as_bytes());
         Ok(())

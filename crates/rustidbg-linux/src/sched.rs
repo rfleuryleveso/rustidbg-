@@ -36,7 +36,7 @@ use std::time::Duration;
 
 use rustidbg_core::{Arch, CpuContext, Emulator, Error, Reg, Result};
 
-use crate::fd::Pipe;
+use crate::io::TimerFd;
 use crate::signal::{SigFrame, SigInfo};
 use crate::{Ctx, Errno, Kernel, SysResult};
 
@@ -54,9 +54,12 @@ pub(crate) enum Wait {
     /// `nanosleep`: woken by the deadline, or by a signal, which writes the
     /// time left to `rem` (a `timespec`, 64-bit fields if `wide`).
     Sleep { rem: u64, wide: bool },
-    /// `read` of an empty pipe. The syscall is restarted when the pipe has
-    /// data or no writer left.
-    Pipe(Weak<RefCell<Pipe>>),
+    /// A file descriptor operation that would block (`read` of an empty pipe
+    /// or socket, `poll`, `epoll_wait`, `accept`, ...). The thread is woken
+    /// when any I/O happened after `epoch` and the syscall is run again. A
+    /// signal makes it fail with `EINTR`, or restart if `restartable` and the
+    /// handler has `SA_RESTART`.
+    Io { epoch: u64, restartable: bool },
     /// `rt_sigsuspend`: woken by any signal it does not block.
     SigSuspend,
     /// `rt_sigtimedwait` for the signals in `set`; `info` receives the siginfo.
@@ -100,6 +103,12 @@ pub struct Thread {
     pub(crate) frames: Vec<SigFrame>,
     /// The mask `rt_sigsuspend` replaced, restored by the handler's return.
     pub(crate) suspend_mask: Option<u64>,
+    /// Length of the `svc` instruction the program counter was moved back
+    /// over by [`block_restart`]; 0 if it was not.
+    pub(crate) rewound: u8,
+    /// Deadline of the syscall being restarted, given back to it when it runs
+    /// again so that a restart does not extend its timeout.
+    pub(crate) restart_deadline: Option<u64>,
 }
 
 impl Thread {
@@ -117,6 +126,8 @@ impl Thread {
             altstack: (0, crate::signal::SS_DISABLE, 0),
             frames: Vec::new(),
             suspend_mask: None,
+            rewound: 0,
+            restart_deadline: None,
         }
     }
 
@@ -133,7 +144,7 @@ impl Thread {
                 let w = match wait {
                     Wait::Futex { addr, .. } => format!("futex wait on {addr:#x}"),
                     Wait::Sleep { .. } => "sleeping".into(),
-                    Wait::Pipe(_) => "reading an empty pipe".into(),
+                    Wait::Io { .. } => "waiting for I/O".into(),
                     Wait::SigSuspend => "in sigsuspend".into(),
                     Wait::Signals { set, .. } => format!("waiting for signals {set:#x}"),
                     Wait::Host => "parked in the host".into(),
@@ -169,6 +180,14 @@ pub struct Sched {
     pub(crate) itimer: Option<(u64, u64)>,
     /// The time [`Linux::run_threads`](crate::Linux::run_threads) may advance to.
     pub(crate) idle_limit: Option<u64>,
+    /// Counter bumped whenever I/O state may have changed; threads in
+    /// [`Wait::Io`] wake when it moves.
+    pub(crate) io_epoch: u64,
+    /// Armed `timerfd`s, whose expiries are scheduler deadlines.
+    pub(crate) timerfds: Vec<Weak<RefCell<TimerFd>>>,
+    /// The restart deadline of the syscall being handled, taken from the
+    /// thread at syscall entry.
+    pub(crate) resume_deadline: Option<u64>,
 }
 
 impl Sched {
@@ -187,6 +206,9 @@ impl Sched {
             quantum,
             itimer: None,
             idle_limit: None,
+            io_epoch: 0,
+            timerfds: Vec::new(),
+            resume_deadline: None,
         }
     }
 
@@ -242,7 +264,14 @@ impl Sched {
             State::Blocked { deadline, .. } => deadline,
             _ => None,
         });
-        threads.chain(self.itimer.map(|(d, _)| d)).min()
+        let timers = self
+            .timerfds
+            .iter()
+            .filter_map(|t| t.upgrade().and_then(|t| t.borrow().next));
+        threads
+            .chain(self.itimer.map(|(d, _)| d))
+            .chain(timers)
+            .min()
     }
 
     /// Text for [`Error::Deadlock`].
@@ -388,18 +417,31 @@ pub(crate) fn block(c: &mut Ctx, wait: Wait, deadline: Option<u64>, on_timeout: 
 }
 
 /// Block the current thread and run the syscall again when it wakes (the
-/// program counter is moved back to the `svc`).
+/// program counter is moved back to the `svc`). A thread woken with a result
+/// instead (`EINTR`) skips the `svc` again.
 pub(crate) fn block_restart(c: &mut Ctx, wait: Wait, deadline: Option<u64>) -> SysResult {
     let insn = if c.emu.is_thumb().unwrap_or(false) {
         2
     } else {
         4
     };
-    let pc = c.emu.reg(Reg::Pc).map_err(|_| Errno::EFAULT)?;
+    // `pc()` keeps bit 0 in Thumb state, so the write stays in Thumb.
+    let pc = c.emu.pc().map_err(|_| Errno::EFAULT)?;
     let _ = c.emu.set_reg(Reg::Pc, pc - insn);
     block(c, wait, deadline, None);
+    let t = c.k.sched.cur_mut();
+    t.rewound = insn as u8;
+    t.restart_deadline = deadline;
     c.k.sched.no_result = true;
     Ok(0)
+}
+
+/// Block on I/O: the syscall runs again after the next I/O event or when
+/// `deadline` (monotonic) passes. The restarted syscall sees the deadline in
+/// [`Sched::resume_deadline`] and reports the timeout itself.
+pub(crate) fn block_io(c: &mut Ctx, restartable: bool, deadline: Option<u64>) -> SysResult {
+    let epoch = c.k.sched.io_epoch;
+    block_restart(c, Wait::Io { epoch, restartable }, deadline)
 }
 
 /// Save the running thread and load `to`.
@@ -434,6 +476,18 @@ fn wake_ready(emu: &mut Emulator, k: &mut Kernel) -> Result<()> {
             crate::signal::post_process(emu, k, crate::signal::SIGALRM, SigInfo::timer());
         }
     }
+    // Timerfd expiries are I/O events.
+    let mut fired = false;
+    k.sched.timerfds.retain(|t| match t.upgrade() {
+        Some(t) => {
+            fired |= t.borrow_mut().update(now);
+            true
+        }
+        None => false,
+    });
+    if fired {
+        k.sched.io_epoch += 1;
+    }
     let tids: Vec<u32> = k.sched.threads.keys().copied().collect();
     for tid in tids {
         let t = &k.sched.threads[&tid];
@@ -445,17 +499,8 @@ fn wake_ready(emu: &mut Emulator, k: &mut Kernel) -> Result<()> {
         else {
             continue;
         };
-        let pipe_ready = match wait {
-            Wait::Pipe(p) => match p.upgrade() {
-                Some(p) => {
-                    let p = p.borrow();
-                    !p.data.is_empty() || p.writers == 0
-                }
-                None => true,
-            },
-            _ => false,
-        };
-        if pipe_ready {
+        let io_ready = matches!(wait, Wait::Io { epoch, .. } if *epoch != k.sched.io_epoch);
+        if io_ready {
             k.sched.wake(tid, None);
         } else if deadline.is_some_and(|d| now >= d) {
             let r = *on_timeout;
@@ -480,7 +525,16 @@ pub(crate) fn schedule(emu: &mut Emulator, k: &mut Kernel) -> Result<()> {
                 .is_some_and(|d| k.sched.idle_limit.is_some_and(|l| d <= l));
         if let (Some(t), false) = (picked, idle_with_timer) {
             switch_to(emu, k, t)?;
-            if let Some(v) = k.sched.cur_mut().wake_result.take() {
+            let t = k.sched.cur_mut();
+            let rewound = std::mem::take(&mut t.rewound);
+            if let Some(v) = t.wake_result.take() {
+                t.restart_deadline = None;
+                if rewound != 0 {
+                    // Woken with a result: step over the svc again.
+                    // `pc()` keeps the Thumb bit.
+                    let pc = emu.pc()?;
+                    emu.set_reg(Reg::Pc, pc + rewound as u64)?;
+                }
                 crate::set_result(emu, Ok(v))?;
             }
             return Ok(());

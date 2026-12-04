@@ -28,6 +28,7 @@ pub const SIGTRAP: u32 = 5;
 pub const SIGBUS: u32 = 7;
 pub const SIGKILL: u32 = 9;
 pub const SIGSEGV: u32 = 11;
+pub const SIGPIPE: u32 = 13;
 pub const SIGALRM: u32 = 14;
 pub const SIGCHLD: u32 = 17;
 pub const SIGCONT: u32 = 18;
@@ -36,6 +37,7 @@ pub const SIGURG: u32 = 23;
 pub const SIGWINCH: u32 = 28;
 
 pub(crate) const SA_SIGINFO: u64 = 4;
+pub(crate) const SA_RESTART: u64 = 0x1000_0000;
 pub(crate) const SA_RESTORER: u64 = 0x0400_0000;
 pub(crate) const SA_ONSTACK: u64 = 0x0800_0000;
 pub(crate) const SA_NODEFER: u64 = 0x4000_0000;
@@ -192,6 +194,9 @@ pub(crate) fn post_thread(
     }
     let t = k.sched.threads.get_mut(&tid).unwrap();
     t.pending.entry(sig).or_insert(info);
+    // A new pending signal makes signalfds readable.
+    k.sched.io_epoch += 1;
+    let t = k.sched.threads.get_mut(&tid).unwrap();
     if blocked {
         return Ok(());
     }
@@ -207,10 +212,17 @@ pub(crate) fn post_thread(
             let _ = sched::write_timespec(emu, rem, left, wide);
         }
     }
+    let restart = action(k, sig).flags & SA_RESTART != 0;
     let t = k.sched.threads.get_mut(&tid).unwrap();
     let wake = match &t.state {
         State::Blocked { wait, .. } => match wait {
-            Wait::Pipe(_) => Some(None),
+            Wait::Io { restartable, .. } => {
+                if *restartable && restart {
+                    Some(None)
+                } else {
+                    Some(Some(Errno::EINTR.as_ret()))
+                }
+            }
             Wait::Host => None,
             _ => Some(Some(Errno::EINTR.as_ret())),
         },
@@ -743,6 +755,67 @@ pub(crate) fn sys_rt_sigsuspend(c: &mut Ctx, mask: u64) -> SysResult {
     }
     sched::block(c, Wait::SigSuspend, None, Some(Errno::EINTR.as_ret()));
     Ok(0)
+}
+
+/// Install the temporary signal mask of `ppoll`, `pselect6` or
+/// `epoll_pwait`, read from `mask` (no change if 0). The old mask comes back
+/// when the syscall returns, after any handler it lets run. Fails with
+/// `EINTR` if a pending signal is deliverable under the new mask.
+pub(crate) fn set_temp_mask(c: &mut Ctx, mask: u64) -> std::result::Result<(), Errno> {
+    if mask == 0 {
+        return Ok(());
+    }
+    let new = c.emu.read_u64(mask).map_err(|_| Errno::EFAULT)? & !UNBLOCKABLE;
+    let t = c.k.sched.cur_mut();
+    if t.suspend_mask.is_none() {
+        t.suspend_mask = Some(t.sigmask);
+    }
+    t.sigmask = new;
+    if t.pending.keys().any(|&s| new & bit(s) == 0) {
+        return Err(Errno::EINTR);
+    }
+    Ok(())
+}
+
+/// Threads whose pending signals a signalfd of the current thread sees: the
+/// thread itself, then the main thread, which holds process-directed signals
+/// that every thread blocks.
+fn signalfd_threads(k: &Kernel) -> [u32; 2] {
+    [k.sched.current, k.config.pid]
+}
+
+/// Is a signal in `mask` pending for a signalfd read?
+pub(crate) fn signalfd_ready(k: &Kernel, mask: u64) -> bool {
+    signalfd_threads(k).iter().any(|tid| {
+        k.sched
+            .threads
+            .get(tid)
+            .is_some_and(|t| t.pending.keys().any(|&s| mask & bit(s) != 0))
+    })
+}
+
+/// Dequeue a signal in `mask` for a signalfd read, as a 128-byte
+/// `struct signalfd_siginfo`.
+pub(crate) fn signalfd_take(k: &mut Kernel, mask: u64) -> Option<[u8; 128]> {
+    for tid in signalfd_threads(k) {
+        let Some(t) = k.sched.threads.get_mut(&tid) else {
+            continue;
+        };
+        let Some(sig) = t.pending.keys().copied().find(|&s| mask & bit(s) != 0) else {
+            continue;
+        };
+        let si = t.pending.remove(&sig).unwrap();
+        let mut b = [0u8; 128];
+        put32(&mut b, 0, si.signo);
+        put32(&mut b, 8, si.code as u32);
+        put32(&mut b, 12, si.pid);
+        put32(&mut b, 16, si.uid);
+        put32(&mut b, 44, si.value as u32); // ssi_int
+        put64(&mut b, 48, si.value); // ssi_ptr
+        put64(&mut b, 72, si.addr);
+        return Some(b);
+    }
+    None
 }
 
 /// `rt_sigtimedwait(set, info, timeout, sigsetsize)`.

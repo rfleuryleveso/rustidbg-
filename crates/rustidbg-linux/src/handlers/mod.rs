@@ -5,7 +5,7 @@
 
 use rustidbg_core::{page_ceil, Arch, Error, Perm, Reg, Result, PAGE_SIZE};
 
-use crate::{sched, signal, Ctx, Errno, SharedMap, SysResult, Sysno};
+use crate::{io, net, sched, signal, Ctx, Errno, SharedMap, SysResult, Sysno};
 
 pub(crate) mod fs;
 
@@ -36,6 +36,14 @@ fn soff(c: &Ctx, v: u64) -> u64 {
         Arch::Arm64 => v,
         Arch::Arm32 => v as u32 as i32 as i64 as u64,
     }
+}
+
+/// An optional `timespec` timeout argument, in nanoseconds (0 = none).
+fn ts_opt(c: &Ctx, at: u64, wide: bool) -> Result<Option<u64>, Errno> {
+    if at == 0 {
+        return Ok(None);
+    }
+    sched::read_timespec(c, at, wide).map(Some)
 }
 
 /// `Some(result)` if the syscall is implemented, `None` if not.
@@ -202,6 +210,73 @@ pub(crate) fn dispatch(c: &mut Ctx, s: Sysno) -> Option<Result<SysResult>> {
         truncate64 => fs::truncate(c, a[0], fs::pair64(a[2], a[3])),
         ftruncate => fs::ftruncate(c, a[0], soff(c, a[1])),
         ftruncate64 => fs::ftruncate(c, a[0], fs::pair64(a[2], a[3])),
+
+        // readiness and multiplexing
+        poll => io::sys_poll(c, a[0], a[1], io::ms_timeout(a[2]), 0, io::TimeLeft::None),
+        ppoll | ppoll_time64 => {
+            let wide = s == ppoll_time64;
+            let left = io::TimeLeft::Timespec(a[2], wide);
+            ts_opt(c, a[2], wide).and_then(|t| io::sys_poll(c, a[0], a[1], t, a[3], left))
+        }
+        _newselect => {
+            let t = if a[4] == 0 {
+                Ok(None)
+            } else {
+                io::read_timeval(c, a[4]).map(Some)
+            };
+            let left = io::TimeLeft::Timeval(a[4]);
+            t.and_then(|t| io::sys_select(c, a[0], [a[1], a[2], a[3]], t, 0, left))
+        }
+        pselect6 | pselect6_time64 => {
+            let wide = s == pselect6_time64;
+            ts_opt(c, a[4], wide).and_then(|t| {
+                let m = io::pselect_sigmask(c, a[5])?;
+                let left = io::TimeLeft::Timespec(a[4], wide);
+                io::sys_select(c, a[0], [a[1], a[2], a[3]], t, m, left)
+            })
+        }
+        epoll_create => match fs::int(a[0]) {
+            n if n <= 0 => Err(Errno::EINVAL),
+            _ => io::sys_epoll_create(c, 0),
+        },
+        epoll_create1 => io::sys_epoll_create(c, a[0]),
+        epoll_ctl => io::sys_epoll_ctl(c, a[0], a[1], a[2], a[3]),
+        epoll_wait => io::sys_epoll_wait(c, a[0], a[1], a[2], io::ms_timeout(a[3]), 0),
+        epoll_pwait => io::sys_epoll_wait(c, a[0], a[1], a[2], io::ms_timeout(a[3]), a[4]),
+        epoll_pwait2 => {
+            ts_opt(c, a[3], true).and_then(|t| io::sys_epoll_wait(c, a[0], a[1], a[2], t, a[4]))
+        }
+        eventfd => io::sys_eventfd(c, a[0], 0),
+        eventfd2 => io::sys_eventfd(c, a[0], a[1]),
+        timerfd_create => io::sys_timerfd_create(c, a[0], a[1]),
+        timerfd_settime => io::sys_timerfd_settime(c, a[0], a[1], a[2], a[3], false),
+        timerfd_settime64 => io::sys_timerfd_settime(c, a[0], a[1], a[2], a[3], true),
+        timerfd_gettime => io::sys_timerfd_gettime(c, a[0], a[1], false),
+        timerfd_gettime64 => io::sys_timerfd_gettime(c, a[0], a[1], true),
+        signalfd => io::sys_signalfd(c, a[0], a[1], a[2], 0),
+        signalfd4 => io::sys_signalfd(c, a[0], a[1], a[2], a[3]),
+
+        // sockets
+        socket => net::sys_socket(c, a[0], a[1], a[2]),
+        socketpair => net::sys_socketpair(c, a[0], a[1], a[2], a[3]),
+        bind => net::sys_bind(c, a[0], a[1], a[2]),
+        listen => net::sys_listen(c, a[0], a[1]),
+        accept => net::sys_accept(c, a[0], a[1], a[2], 0),
+        accept4 => net::sys_accept(c, a[0], a[1], a[2], a[3]),
+        connect => net::sys_connect(c, a[0], a[1], a[2]),
+        getsockname => net::sys_getname(c, a[0], a[1], a[2], false),
+        getpeername => net::sys_getname(c, a[0], a[1], a[2], true),
+        sendto => net::sys_sendto(c, a[0], a[1], a[2], a[3], a[4], a[5]),
+        send => net::sys_sendto(c, a[0], a[1], a[2], a[3], 0, 0),
+        recvfrom => net::sys_recvfrom(c, a[0], a[1], a[2], a[3], a[4], a[5]),
+        recv => net::sys_recvfrom(c, a[0], a[1], a[2], a[3], 0, 0),
+        sendmsg => net::sys_sendmsg(c, a[0], a[1], a[2]),
+        recvmsg => net::sys_recvmsg(c, a[0], a[1], a[2]),
+        sendmmsg => net::sys_mmsg(c, a[0], a[1], a[2], a[3], false),
+        recvmmsg | recvmmsg_time64 => net::sys_mmsg(c, a[0], a[1], a[2], a[3], true),
+        shutdown => net::sys_shutdown(c, a[0], a[1]),
+        setsockopt => net::sys_setsockopt(c, a[0], a[1], a[2], a[3], a[4]),
+        getsockopt => net::sys_getsockopt(c, a[0], a[1], a[2], a[3], a[4]),
 
         // time and randomness
         clock_gettime => sys_clock_gettime(c, a[0], a[1], false),
