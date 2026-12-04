@@ -230,7 +230,7 @@ fn syscalls_used_by_init_are_implemented() {
         let stats = a.linux.stats();
         let missing: Vec<_> = stats
             .iter()
-            .filter(|(s, st)| st.unimplemented > 0 && s.name() != "openat")
+            .filter(|(_, st)| st.unimplemented > 0)
             .map(|(s, _)| s.name())
             .collect();
         assert!(missing.is_empty(), "{arch:?}: {missing:?}");

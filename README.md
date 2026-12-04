@@ -13,10 +13,10 @@ The goal is to match unidbg's core use case and do better on three points:
 * **Test coverage.** Per-syscall and per-JNI-function tests on both ABIs,
   line coverage in CI, and a generated coverage matrix.
 
-> Status: **milestone 2 of 6.** Bionic's own `libc.so` (Android 6.0) loads and
+> Status: **milestone 3 of 6.** Bionic's own `libc.so` (Android 6.0) loads and
 > initializes on ARM64 and ARM32, and library code can call `printf`, `malloc`,
-> `qsort`, `dlopen` and so on. The full syscall layer and virtual filesystem, JNI,
-> and threads come next. See [docs/ROADMAP.md](docs/ROADMAP.md).
+> `qsort`, `dlopen`, `fopen`, `opendir`, `mmap`, `__system_property_get` and so on
+> against a virtual filesystem with a synthesized `/proc`. JNI and threads come next. See [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Workspace
 
@@ -25,8 +25,8 @@ The goal is to match unidbg's core use case and do better on three points:
 | `rustidbg-core` | `Backend` trait, `Emulator` (address space, guest calls, host callbacks, syscall dispatch), `MemoryMap` |
 | `rustidbg-unicorn` | Unicorn 2 backend (ARMv7-A Cortex-A15 and ARMv8-A, FP/SIMD enabled) |
 | `rustidbg-elf` | ELF parser and Bionic-compatible dynamic linker: REL/RELA, Android packed relocations (APS2), RELR, IFUNC/IRELATIVE, GNU and SysV hash, symbol versions, RELRO, constructor ordering, load rollback; host `libdl` (`dlopen`, `dlsym`, `dladdr`, `dl_iterate_phdr`, `dl_unwind_find_exidx`, ...) |
-| `rustidbg-linux` | Syscall layer with tables generated from Linux 6.12 for both ABIs, and per-syscall statistics that include unimplemented calls |
-| `rustidbg-android` | `AndroidEmulator`: process setup (TLS, `KernelArgumentBlock`, auxv), bundled Bionic SDK 23 libraries, high-level API |
+| `rustidbg-linux` | Syscall layer with tables generated from Linux 6.12 for both ABIs and per-syscall statistics that include unimplemented calls; overlay VFS with host mounts, descriptor table, pipes, synthesized `/proc`, file-backed `mmap` |
+| `rustidbg-android` | `AndroidEmulator`: process setup (TLS, `KernelArgumentBlock`, auxv), bundled Bionic SDK 23 libraries (also visible at `/system/lib[64]`), system properties, high-level API |
 
 Planned: `rustidbg-jni` (fake JVM) and `rustidbg-cli`.
 
@@ -58,6 +58,17 @@ emu.patch_code(0x10000, &[0x00, 0x00, 0x01, 0x8b, 0xc0, 0x03, 0x5f, 0xd6])?; // 
 let double = emu.register_callback("double", |emu| Ok(emu.arg(0)? * 2))?;
 
 assert_eq!(emu.call(0x10000, &[2, 3])?, 5);
+```
+
+### Files
+
+```rust
+let mut config = AndroidConfig::new(Arch::Arm64);
+config.properties.insert("ro.product.model".into(), "Pixel".into());
+let mut android = AndroidEmulator::new(config)?;
+android.linux.vfs().add_file("/data/local/tmp/key.bin", key.to_vec());
+android.linux.vfs().mount("/sdcard", "/path/on/host", false); // read-only: writes stay in memory
+assert_eq!(android.property("ro.build.version.sdk")?.as_deref(), Some("23"));
 ```
 
 ### How it works

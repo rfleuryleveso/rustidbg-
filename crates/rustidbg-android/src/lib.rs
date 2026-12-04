@@ -12,7 +12,9 @@
 //! ```
 
 mod process;
+mod properties;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -24,6 +26,7 @@ use rustidbg_linux::{Linux, LinuxConfig};
 use rustidbg_unicorn::UnicornBackend;
 
 pub use process::ProcessInfo;
+pub use properties::{default_properties, PropertyArea, PropertyError};
 
 /// Directory holding the bundled Bionic libraries (AOSP 6.0, SDK 23).
 pub fn bundled_libs_dir(arch: Arch) -> PathBuf {
@@ -51,6 +54,10 @@ pub struct AndroidConfig {
     /// `(host directory, guest directory)`.
     pub lib_dirs: Vec<(PathBuf, String)>,
     pub stack_size: u64,
+    /// System properties, readable with `__system_property_get`.
+    pub properties: BTreeMap<String, String>,
+    /// Kernel settings. `process_name` and `exe_path` follow this config when
+    /// left at their defaults.
     pub linux: LinuxConfig,
 }
 
@@ -66,6 +73,7 @@ impl AndroidConfig {
             ],
             lib_dirs: Vec::new(),
             stack_size: 0x10_0000,
+            properties: default_properties(arch),
             linux: LinuxConfig::default(),
         }
     }
@@ -93,8 +101,35 @@ impl AndroidEmulator {
                 ..EmulatorConfig::default()
             },
         )?;
-        let linux = Rc::new(Linux::new(config.linux.clone()));
+        let mut linux_config = config.linux.clone();
+        let defaults = LinuxConfig::default();
+        if linux_config.process_name == defaults.process_name {
+            linux_config.process_name = config.process_name.clone();
+        }
+        if linux_config.exe_path == defaults.exe_path {
+            linux_config.exe_path = match arch {
+                Arch::Arm32 => "/system/bin/app_process32",
+                Arch::Arm64 => "/system/bin/app_process64",
+            }
+            .into();
+        }
+        let linux = Rc::new(Linux::new(linux_config));
         emu.set_syscall_handler(linux.clone());
+        {
+            let area = PropertyArea::build(&config.properties)
+                .map_err(|e| Error::InvalidArgument(format!("system properties: {e:?}")))?;
+            let mut vfs = linux.vfs();
+            vfs.add_file_with_mode("/dev/__properties__", area.into_bytes(), 0o444);
+            vfs.mount(
+                &format!("/system/{}", lib_dir_name(arch)),
+                bundled_libs_dir(arch),
+                false,
+            );
+            for (host, guest) in &config.lib_dirs {
+                vfs.mount(guest, host, false);
+            }
+            vfs.add_dir(&format!("/data/data/{}", config.process_name));
+        }
 
         let process = process::setup(&mut emu, &config)?;
 
@@ -164,6 +199,9 @@ impl AndroidEmulator {
                 }
             }
         }
+        self.linux
+            .vfs()
+            .add_file_with_mode(&format!("/data/app/lib/{name}"), data.clone(), 0o755);
         self.linker.borrow_mut().add_file(LibraryFile {
             path: format!("/data/app/lib/{name}"),
             data,
@@ -207,6 +245,17 @@ impl AndroidEmulator {
     /// Guest `errno` of the main thread.
     pub fn errno(&self) -> Result<i32> {
         Ok(self.emu.read_u32(self.process.errno_addr)? as i32)
+    }
+
+    /// Read a system property through Bionic's `__system_property_get`.
+    pub fn property(&mut self, name: &str) -> Result<Option<String>> {
+        let n = self.new_cstring(name)?;
+        let buf = self.malloc(properties::PROP_VALUE_MAX as u64)?;
+        let len = self.call_symbol(self.libc, "__system_property_get", &[n, buf])?;
+        let v = self.emu.read_string(buf)?;
+        self.free(n)?;
+        self.free(buf)?;
+        Ok(((len as u32) > 0).then_some(v))
     }
 
     /// Everything the guest wrote to stdout.

@@ -9,17 +9,24 @@
 //! syscalls it needs.
 
 pub mod errno;
+pub mod fd;
 mod handlers;
+mod procfs;
 pub mod sysno;
+pub mod vfs;
 
-use std::cell::RefCell;
+use std::cell::{RefCell, RefMut};
 use std::collections::BTreeMap;
+use std::rc::Rc;
 use std::time::Instant;
 
 use rustidbg_core::{Arch, Emulator, Error, Reg, Result, SyscallHandler};
 
 pub use errno::Errno;
+pub use fd::FdTable;
+pub use procfs::maps;
 pub use sysno::Sysno;
+pub use vfs::Vfs;
 
 /// Result of a syscall handler: a return value or an errno.
 pub type SysResult = std::result::Result<u64, Errno>;
@@ -37,6 +44,10 @@ pub struct LinuxConfig {
     pub echo_output: bool,
     /// Seed of the deterministic generator behind `getrandom`.
     pub random_seed: u64,
+    /// Process name (`/proc/self/cmdline`, `comm`, initial thread name).
+    pub process_name: String,
+    /// Executable path (`/proc/self/exe`).
+    pub exe_path: String,
 }
 
 impl Default for LinuxConfig {
@@ -50,6 +61,8 @@ impl Default for LinuxConfig {
             kernel_release: "4.14.186-rustidbg".into(),
             echo_output: false,
             random_seed: 0x5eed_5eed_5eed_5eed,
+            process_name: "rustidbg".into(),
+            exe_path: "/system/bin/app_process64".into(),
         }
     }
 }
@@ -75,8 +88,23 @@ pub struct Kernel {
     pub(crate) sigmask: u64,
     pub(crate) sigactions: BTreeMap<u32, Vec<u8>>,
     pub(crate) clear_child_tid: u64,
+    pub vfs: Vfs,
+    pub fds: FdTable,
+    pub cwd: String,
+    pub umask: u32,
+    /// Bytes the guest reads from fd 0.
+    pub stdin: Vec<u8>,
+    pub(crate) shared_maps: Vec<SharedMap>,
     stats: BTreeMap<Sysno, SyscallStats>,
     unknown: BTreeMap<u32, u64>,
+}
+
+/// A `MAP_SHARED` writable file mapping, written back on `munmap` and `msync`.
+pub(crate) struct SharedMap {
+    pub start: u64,
+    pub len: u64,
+    pub offset: u64,
+    pub file: vfs::FileRef,
 }
 
 /// The syscall handler. Install it with [`Emulator::set_syscall_handler`].
@@ -100,6 +128,20 @@ impl Ctx<'_> {
 impl Linux {
     pub fn new(config: LinuxConfig) -> Self {
         let rng = config.random_seed | 1;
+        let thread_name: String = config.process_name.chars().take(15).collect();
+        let mut fds = FdTable::new();
+        for (i, (dev, path)) in [
+            (vfs::Device::Stdin, "/dev/null"),
+            (vfs::Device::Stdout, "/dev/null"),
+            (vfs::Device::Stderr, "/dev/null"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let flags = if i == 0 { fd::O_RDONLY } else { fd::O_WRONLY };
+            let f = fd::OpenFile::new(path, fd::FileKind::Device(dev), flags);
+            fds.set(i, Rc::new(RefCell::new(f)), false);
+        }
         Self {
             kernel: RefCell::new(Kernel {
                 config,
@@ -108,10 +150,16 @@ impl Linux {
                 brk: None,
                 rng,
                 started: Instant::now(),
-                thread_name: String::new(),
+                thread_name,
                 sigmask: 0,
                 sigactions: BTreeMap::new(),
                 clear_child_tid: 0,
+                vfs: Vfs::new(),
+                fds,
+                cwd: "/".into(),
+                umask: 0o077,
+                stdin: Vec::new(),
+                shared_maps: Vec::new(),
                 stats: BTreeMap::new(),
                 unknown: BTreeMap::new(),
             }),
@@ -136,6 +184,25 @@ impl Linux {
     /// Syscall numbers the guest used that are not in the tables, with counts.
     pub fn unknown_syscalls(&self) -> BTreeMap<u32, u64> {
         self.kernel.borrow().unknown.clone()
+    }
+
+    /// The virtual filesystem, to add files and mounts.
+    ///
+    /// Panics if called from inside a syscall.
+    pub fn vfs(&self) -> RefMut<'_, Vfs> {
+        RefMut::map(self.kernel.borrow_mut(), |k| &mut k.vfs)
+    }
+
+    /// The whole kernel state.
+    ///
+    /// Panics if called from inside a syscall.
+    pub fn kernel(&self) -> RefMut<'_, Kernel> {
+        self.kernel.borrow_mut()
+    }
+
+    /// Append bytes for the guest to read on fd 0.
+    pub fn push_stdin(&self, data: &[u8]) {
+        self.kernel.borrow_mut().stdin.extend_from_slice(data);
     }
 
     /// Access the configuration.

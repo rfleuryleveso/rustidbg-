@@ -72,14 +72,19 @@ tests/fixtures/         C sources + prebuilt .so for arm/arm64 (built with NDK r
 
 ## Milestones
 
-Progress: milestones 1 and 2 are done (see below).
+Progress: milestones 1 to 3 are done (see below).
 
 1. ✅ **Skeleton:** workspace, `Backend` trait, Unicorn backend, memory manager. Test: run a raw ARM64 and ARM32 code blob.
 2. ✅ **ELF loader and linker:** load Bionic `libc.so`, run its init, and call `strlen`/`sprintf`. Handle Thumb interworking on ARM32.
    Delivered beyond the plan: APS2 and RELR, IFUNC, load rollback, traps that name unresolved imports, host libdl,
    syscall tables generated from Linux 6.12, per-syscall statistics, and all bundled Bionic libraries linking with
    no unresolved symbols. Bionic's init only reaches `openat`, for `/dev/__properties__`, which milestone 3 implements.
-3. **Syscall core:** dispatcher, fd table, VFS, mmap/brk, time and identity. A fixture `printf("hello")` runs end to end.
+3. ✅ **Syscall core:** dispatcher, fd table, VFS, mmap/brk, time and identity. A fixture `printf("hello")` runs end to end.
+   Delivered: an overlay VFS (in-memory files, read-only or writable host mounts with copy-up, symlinks, hard links,
+   whiteouts, resolvers), Linux-style descriptors and open file descriptions, pipes, a synthesized `/proc`
+   (`maps`, `status`, `fd/`, `exe`, `cpuinfo`, ...), about 90 file syscalls with both ABIs' struct layouts,
+   file-backed `mmap` with `MAP_SHARED` write-back, `mremap`, `msync`, and the Bionic 6.0 system property area,
+   so `__system_property_get` works. Bionic's init now uses only implemented syscalls.
 4. **JNI:** JavaVM/JNIEnv, `JNI_OnLoad`, `RegisterNatives`, calling a `native` method with strings and arrays, and the `Jvm` trait.
 5. **Threads, futex and signals:** `pthread_create`/`join` and mutex fixtures work.
 6. **Coverage push:** extend the matrix, close gaps, and wire up CI, llvm-cov and the CLI with instruction and memory tracing.
