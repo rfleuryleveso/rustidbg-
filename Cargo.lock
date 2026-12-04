@@ -383,6 +383,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustidbg-cli"
+version = "0.1.0"
+dependencies = [
+ "env_logger",
+ "log",
+ "rustidbg-android",
+ "rustidbg-core",
+ "rustidbg-elf",
+ "rustidbg-jni",
+ "rustidbg-linux",
+]
+
+[[package]]
 name = "rustidbg-core"
 version = "0.1.0"
 dependencies = [
@@ -558,4 +571,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eed2df9f5f458664c87437f6758f0d93085b06433bf66b2b84c23c19f3d2012c"
 dependencies = [
  "windows-link 0.101.0",
+]
+
+[[package]]
+name = "xtask"
+version = "0.1.0"
+dependencies = [
+ "rustidbg-core",
+ "rustidbg-jni",
+ "rustidbg-linux",
+ "rustidbg-unicorn",
 ]

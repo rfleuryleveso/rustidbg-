@@ -490,3 +490,30 @@ JNIEXPORT jint JNICALL Java_com_example_Native_fromThread(JNIEnv* env, jclass cl
     (*env)->DeleteGlobalRef(env, callback);
     return env_differs ? thread_result : -100;
 }
+
+static jobject leaked;
+
+static void* misuse_thread(void* arg) {
+    (void)arg;
+    JNIEnv* env = 0;
+    (*jvm)->AttachCurrentThread(jvm, &env, 0);
+    /* A local reference of its own works... */
+    jstring s = (*env)->NewStringUTF(env, "mine");
+    thread_result = (*env)->GetStringUTFLength(env, s);
+    /* ...one from the main thread does not. */
+    (*env)->GetObjectClass(env, leaked);
+    (*jvm)->DetachCurrentThread(jvm);
+    return 0;
+}
+
+/* Native.leakLocal(Object o): hands the local reference o to another thread
+ * (a bug ART reports as "use of invalid jobject"). */
+JNIEXPORT jint JNICALL Java_com_example_Native_leakLocal(JNIEnv* env, jclass cls, jobject o) {
+    (void)cls;
+    pthread_t t;
+    (*env)->GetJavaVM(env, &jvm);
+    leaked = o;
+    pthread_create(&t, 0, misuse_thread, 0);
+    pthread_join(t, 0);
+    return thread_result;
+}

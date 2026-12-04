@@ -348,3 +348,26 @@ fn jni_from_another_thread_needs_attach() {
         );
     }
 }
+
+#[test]
+fn local_reference_used_on_another_thread_is_an_error() {
+    for arch in ARCHES {
+        let (mut a, _) = load(arch);
+        a.vm().unwrap();
+        let o = ObjData::string("x");
+        let e = a
+            .call_static(
+                "com/example/Native",
+                "leakLocal",
+                "(Ljava/lang/Object;)I",
+                &[JValue::Object(Some(o))],
+            )
+            .expect_err("cross-thread local reference");
+        let main = a.linux.config().pid;
+        let msg = e.to_string();
+        assert!(
+            msg.contains(&format!("of thread {main} used on thread {}", main + 1)),
+            "{arch:?}: {msg}"
+        );
+    }
+}

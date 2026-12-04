@@ -620,7 +620,10 @@ impl Emulator {
             // margin costs nothing and protects sloppy code.
             self.reg(Reg::Sp)?.saturating_sub(0x100)
         } else {
-            self.stack_top
+            // A real main thread has argv, envp and auxv above its first
+            // frame, and some code reads past its own frame (Bionic's ARM32
+            // `syscall()` loads four stacked arguments whatever the count).
+            self.stack_top - 0x100
         };
         let layout = crate::abi::layout(self.arch, args);
         let mut sp = top - layout.stack.len() as u64;
@@ -636,7 +639,12 @@ impl Emulator {
         let r = self.run(addr, RETURN_SENTINEL);
         self.depth -= 1;
         r?;
-        crate::abi::read_ret(self)
+        let ret = crate::abi::read_ret(self);
+        if self.depth == 0 {
+            // Unwind the margin too.
+            self.set_reg(Reg::Sp, self.stack_top)?;
+        }
+        ret
     }
 
     /// Run from `begin` until the program counter reaches `until`, dispatching
@@ -757,6 +765,11 @@ impl Emulator {
     /// Install a per-instruction trace callback, or remove it with `None`.
     pub fn set_code_trace(&mut self, cb: Option<Box<dyn FnMut(u64, u32)>>) -> Result<()> {
         self.backend.set_code_trace(cb)
+    }
+
+    /// Install a data access trace callback, or remove it with `None`.
+    pub fn set_mem_trace(&mut self, cb: Option<Box<dyn FnMut(crate::MemAccess)>>) -> Result<()> {
+        self.backend.set_mem_trace(cb)
     }
 
     /// Limit how many instructions one backend run may execute (0 = unlimited).

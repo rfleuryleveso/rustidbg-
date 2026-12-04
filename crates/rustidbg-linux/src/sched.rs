@@ -427,7 +427,7 @@ pub(crate) fn block_restart(c: &mut Ctx, wait: Wait, deadline: Option<u64>) -> S
     };
     // `pc()` keeps bit 0 in Thumb state, so the write stays in Thumb.
     let pc = c.emu.pc().map_err(|_| Errno::EFAULT)?;
-    let _ = c.emu.set_reg(Reg::Pc, pc - insn);
+    let _ = c.emu.set_reg(Reg::Pc, pc.wrapping_sub(insn));
     block(c, wait, deadline, None);
     let t = c.k.sched.cur_mut();
     t.rewound = insn as u8;
@@ -893,11 +893,12 @@ pub(crate) fn check_tid(c: &Ctx, pid: u64) -> std::result::Result<u32, Errno> {
 
 pub(crate) fn sys_robust_list(c: &mut Ctx, set: bool) -> SysResult {
     let a = c.args;
+    // sizeof(struct robust_list_head)
+    let want = match c.arch() {
+        Arch::Arm64 => 24,
+        Arch::Arm32 => 12,
+    };
     if set {
-        let want = match c.arch() {
-            Arch::Arm64 => 24,
-            Arch::Arm32 => 12,
-        };
         if a[1] != want {
             return Err(Errno::EINVAL);
         }
@@ -905,9 +906,10 @@ pub(crate) fn sys_robust_list(c: &mut Ctx, set: bool) -> SysResult {
         return Ok(0);
     }
     let tid = check_tid(c, a[0])?;
-    let (head, len) = c.k.sched.threads[&tid].robust_list;
+    // The kernel reports the structure size even when no list was set.
+    let head = c.k.sched.threads[&tid].robust_list.0;
     c.emu.write_ptr(a[1], head).map_err(|_| Errno::EFAULT)?;
-    c.emu.write_ptr(a[2], len).map_err(|_| Errno::EFAULT)?;
+    c.emu.write_ptr(a[2], want).map_err(|_| Errno::EFAULT)?;
     Ok(0)
 }
 

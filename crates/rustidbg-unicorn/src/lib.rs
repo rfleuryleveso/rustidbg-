@@ -10,7 +10,7 @@
 
 use std::any::Any;
 
-use rustidbg_core::{Arch, Backend, Error, FaultKind, Perm, Reg, Result, StopReason};
+use rustidbg_core::{Arch, Backend, Error, FaultKind, MemAccess, Perm, Reg, Result, StopReason};
 use unicorn_engine::unicorn_const::{
     uc_error, Arch as UcArch, ArmCpuModel, HookType, MemType, Mode, Prot,
 };
@@ -30,6 +30,7 @@ pub struct UnicornBackend {
     arch: Arch,
     instruction_limit: u64,
     trace_hook: Option<UcHookId>,
+    mem_hook: Option<UcHookId>,
 }
 
 fn uc_err(e: uc_error) -> String {
@@ -80,6 +81,7 @@ impl UnicornBackend {
             arch,
             instruction_limit: 0,
             trace_hook: None,
+            mem_hook: None,
         };
         b.enable_fp()?;
         Ok(b)
@@ -248,6 +250,33 @@ impl Backend for UnicornBackend {
                 .add_code_hook(1, 0, move |_, addr, size| cb(addr, size))
                 .map_err(|e| self.err(e))?;
             self.trace_hook = Some(id);
+        }
+        Ok(())
+    }
+
+    fn set_mem_trace(&mut self, cb: Option<Box<dyn FnMut(MemAccess)>>) -> Result<()> {
+        if let Some(id) = self.mem_hook.take() {
+            self.uc.remove_hook(id).map_err(|e| self.err(e))?;
+        }
+        if let Some(mut cb) = cb {
+            let id = self
+                .uc
+                .add_mem_hook(
+                    HookType::MEM_READ | HookType::MEM_WRITE,
+                    1,
+                    0,
+                    move |_, ty, addr, size, value| {
+                        cb(MemAccess {
+                            write: ty == MemType::WRITE,
+                            addr,
+                            size: size as u32,
+                            value: value as u64,
+                        });
+                        true
+                    },
+                )
+                .map_err(|e| self.err(e))?;
+            self.mem_hook = Some(id);
         }
         Ok(())
     }

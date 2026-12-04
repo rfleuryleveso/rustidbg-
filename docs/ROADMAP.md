@@ -100,7 +100,14 @@ Progress: milestones 1 to 5 are done (see below).
    and faults delivered as `SIGSEGV`/`SIGILL`/`SIGTRAP`. JNI threads attach with their own `JNIEnv`. A C fixture
    covers mutexes under heavy preemption, condition variables, joins, thread keys, spinning without syscalls,
    sleeping, signals between threads, and recovery from `SIGSEGV` with `siglongjmp`, on both ABIs.
-6. **Coverage push:** extend the matrix, close gaps, and wire up CI, llvm-cov and the CLI with instruction and memory tracing.
+6. ✅ **Coverage push:** extend the matrix, close gaps, and wire up CI, llvm-cov and the CLI with instruction and memory tracing.
+   Delivered: sockets (`AF_UNIX`, loopback `AF_INET`/`AF_INET6`, a pluggable `Network` for anything else, offline
+   by default), `poll`/`select`/`epoll`/`eventfd`/`timerfd`/`signalfd` on a generic I/O wait with `EINTR` and
+   `SA_RESTART`, `property_service` and `logdw` sockets, `/proc/net`, per-thread JNI local references, the
+   `rustidbg` CLI with instruction, memory, syscall and JNI tracing, and `cargo xtask coverage`. That command
+   writes `docs/COVERAGE.md` from the test suite, and CI fails if it is stale or if anything handled is not exercised.
+   A raw syscall sweep fixture covers the legacy ARM32 entries and `*_time64` variants that Bionic's wrappers skip.
+   It found and fixed two fidelity gaps: `get_robust_list` lengths, and top-level calls having no stack above them.
 
 ## Files to create first (milestone 1–2)
 - `Cargo.toml` (workspace)

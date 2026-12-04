@@ -192,6 +192,22 @@ pub(crate) fn install(vm: &Rc<Vm>, emu: &mut Emulator) -> Result<()> {
 fn call_slot(vm: &Vm, emu: &mut Emulator, i: usize) -> Result<u64> {
     vm.stats.borrow_mut()[i] += 1;
     let name = &slot_names()[i];
+    if vm.tracing() {
+        let args: Vec<String> = (1..4)
+            .map(|n| emu.arg(n).map(|v| vm.describe_arg(v)).unwrap_or_default())
+            .collect();
+        let r = call_slot_inner(vm, emu, i, name);
+        let res = match &r {
+            Ok(v) => vm.describe_arg(*v),
+            Err(e) => format!("error: {e}"),
+        };
+        vm.trace(&format!("JNIEnv->{name}({}) = {res}", args.join(", ")));
+        return r;
+    }
+    call_slot_inner(vm, emu, i, name)
+}
+
+fn call_slot_inner(vm: &Vm, emu: &mut Emulator, i: usize, name: &str) -> Result<u64> {
     match slot(vm, emu, i) {
         Ok(v) => Ok(v),
         Err(JniError::Exception(o)) => {
@@ -782,7 +798,7 @@ fn slot(vm: &Vm, emu: &mut Emulator, i: usize) -> JniResult<u64> {
                 23 => LOCAL,
                 _ => WEAK,
             };
-            if r != 0 && !vm.state.borrow_mut().refs.delete(r, kind) {
+            if r != 0 && !vm.refs().delete(r, kind) {
                 log::warn!(
                     "JNIEnv->{}: {r:#x} is not a live reference of that kind",
                     slot_names()[i]
@@ -997,7 +1013,7 @@ fn slot(vm: &Vm, emu: &mut Emulator, i: usize) -> JniResult<u64> {
         }
         226 => {
             let o = a.obj(emu)?;
-            Ok(vm.state.borrow_mut().refs.new_weak(o))
+            Ok(vm.refs().new_weak(o))
         }
         228 => Ok(vm.pending_exception().is_some() as u64),
         229 => {
@@ -1020,7 +1036,7 @@ fn slot(vm: &Vm, emu: &mut Emulator, i: usize) -> JniResult<u64> {
         }
         232 => {
             let r = a.ptr(emu)?;
-            Ok(vm.state.borrow().refs.ref_type(r))
+            Ok(vm.refs().ref_type(r))
         }
         _ => Err(JniError::Other(format!("slot {i} is reserved"))),
     }

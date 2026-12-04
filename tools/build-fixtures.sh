@@ -2,6 +2,7 @@
 # Build the freestanding ELF fixtures used by rustidbg-elf and rustidbg-android tests.
 # Needs clang and lld (any recent LLVM; no Android NDK required).
 set -euo pipefail
+python3 "$(dirname "$0")/gen-sysnr.py"
 root=$(cd "$(dirname "$0")/.." && pwd)
 src=$root/crates/rustidbg-elf/tests/fixtures/src
 out=$root/crates/rustidbg-elf/tests/fixtures
@@ -27,7 +28,7 @@ build() { # abi target libdir extra...
     done
     clang --target=$target $common $thumb -Wl,-soname,libfix_dl.so -L"$d" -L"$bionic/$libdir" \
         -o "$d/libfix_dl.so" "$src/fix_dl.c" -lfix_dep -ldl
-    for jni in fix_jni fix_jni_cover fix_threads fix_net; do
+    for jni in fix_jni fix_jni_cover fix_threads fix_net fix_sys; do
         clang --target=$target $common $thumb -I"$src" -Wall -Wextra -Wl,-soname,lib$jni.so \
             -o "$d/lib$jni.so" "$src/$jni.c"
     done

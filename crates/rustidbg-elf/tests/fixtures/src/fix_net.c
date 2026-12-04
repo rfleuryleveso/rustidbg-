@@ -651,3 +651,11 @@ long n_eintr(int restart) {
     close(intr_pipe[1]);
     return r == 1 && c == 'k' ? 1000 + usr1s : e;
 }
+
+/* For the CLI tests: the length of a string plus the sum of n bytes. */
+long n_strsum(const char* s, const unsigned char* b, long n) {
+    long r = 0;
+    while (s[r]) r++;
+    for (long i = 0; i < n; i++) r += b[i];
+    return r;
+}

@@ -42,6 +42,9 @@ pub use vfs::Vfs;
 /// Result of a syscall handler: a return value or an errno.
 pub type SysResult = std::result::Result<u64, Errno>;
 
+/// Receives one line per traced call (see `set_tracer`).
+pub type Tracer = Box<dyn FnMut(&str)>;
+
 /// Process identity and behaviour settings.
 #[derive(Debug, Clone)]
 pub struct LinuxConfig {
@@ -116,6 +119,8 @@ pub struct Kernel {
     pub net: net::Net,
     stats: BTreeMap<Sysno, SyscallStats>,
     unknown: BTreeMap<u32, u64>,
+    /// The guest architecture, known from the first syscall.
+    arch: Option<Arch>,
 }
 
 /// A `MAP_SHARED` writable file mapping, written back on `munmap` and `msync`.
@@ -129,6 +134,8 @@ pub(crate) struct SharedMap {
 /// The syscall handler. Install it with [`Emulator::set_syscall_handler`].
 pub struct Linux {
     kernel: RefCell<Kernel>,
+    /// Receives one line per syscall when set.
+    tracer: RefCell<Option<Tracer>>,
 }
 
 /// Syscall context passed to handlers.
@@ -182,7 +189,9 @@ impl Linux {
                 net: net::Net::default(),
                 stats: BTreeMap::new(),
                 unknown: BTreeMap::new(),
+                arch: None,
             }),
+            tracer: RefCell::new(None),
         }
     }
 
@@ -231,6 +240,11 @@ impl Linux {
     /// address unreachable).
     pub fn set_network(&self, network: impl Network + 'static) {
         self.kernel.borrow_mut().net.network = Box::new(network);
+    }
+
+    /// Trace every syscall: `[tid] name(arg0, arg1, arg2, arg3) = result`.
+    pub fn set_tracer(&self, f: Option<Tracer>) {
+        *self.tracer.borrow_mut() = f;
     }
 
     /// Handle requests to `/dev/socket/property_service`.
@@ -342,6 +356,81 @@ impl Linux {
     }
 }
 
+impl Linux {
+    /// The syscalls this kernel handles for the emulator's architecture.
+    /// Each handler is called once with zero arguments on a fresh kernel;
+    /// `emu` is a scratch emulator whose registers are restored after each
+    /// probe (memory at address 0 is never mapped, so pointers fault).
+    pub fn implemented(emu: &mut Emulator) -> Result<Vec<Sysno>> {
+        let arch = emu.arch();
+        let mut out = std::collections::BTreeSet::new();
+        for nr in (0..1024u32).chain(0x0f_0000..0x0f_0010) {
+            let Some(s) = (match arch {
+                Arch::Arm64 => Sysno::from_arm64(nr),
+                Arch::Arm32 => Sysno::from_arm32(nr),
+            }) else {
+                continue;
+            };
+            let linux = Linux::new(LinuxConfig::default());
+            let mut k = linux.kernel.borrow_mut();
+            k.arch = Some(arch);
+            let saved = emu.save_cpu()?;
+            // As if just past an `svc`, so a handler that blocks can rewind.
+            emu.set_reg(Reg::Pc, 0x1004)?;
+            let mut ctx = Ctx {
+                emu: &mut *emu,
+                k: &mut k,
+                args: [0; 7],
+            };
+            if handlers::dispatch(&mut ctx, s).is_some() {
+                out.insert(s);
+            }
+            emu.restore_cpu(&saved)?;
+        }
+        Ok(out.into_iter().collect())
+    }
+}
+
+/// Counter that makes trace file names unique within the host process.
+static TRACE_SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A file in `$RUSTIDBG_TRACE_DIR` for usage statistics, if the variable is set.
+#[doc(hidden)]
+pub fn trace_file(kind: &str) -> Option<std::path::PathBuf> {
+    let dir = std::env::var_os("RUSTIDBG_TRACE_DIR")?;
+    let n = TRACE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let _ = std::fs::create_dir_all(&dir);
+    Some(std::path::PathBuf::from(dir).join(format!("{kind}-{}-{n}.tsv", std::process::id())))
+}
+
+impl Drop for Linux {
+    /// With `RUSTIDBG_TRACE_DIR` set, write the syscall counters there
+    /// (`cargo xtask coverage` collects them): one line per syscall,
+    /// `arch name calls errors unimplemented`.
+    fn drop(&mut self) {
+        let k = self.kernel.borrow();
+        let Some(arch) = k.arch else { return };
+        let Some(path) = trace_file("syscalls") else {
+            return;
+        };
+        let arch = match arch {
+            Arch::Arm64 => "arm64",
+            Arch::Arm32 => "arm32",
+        };
+        let mut out = String::new();
+        for (s, st) in &k.stats {
+            out += &format!(
+                "{arch}\t{}\t{}\t{}\t{}\n",
+                s.name(),
+                st.calls,
+                st.errors,
+                st.unimplemented
+            );
+        }
+        let _ = std::fs::write(path, out);
+    }
+}
+
 impl SyscallHandler for Linux {
     fn syscall(&self, emu: &mut Emulator) -> Result<()> {
         let arch = emu.arch();
@@ -362,6 +451,7 @@ impl SyscallHandler for Linux {
         let mut k = self.kernel.try_borrow_mut().map_err(|_| {
             Error::Other("re-entrant syscall while another syscall is being handled".into())
         })?;
+        k.arch = Some(arch);
         let Some(sysno) = sysno else {
             *k.unknown.entry(nr).or_default() += 1;
             log::warn!(
@@ -394,6 +484,22 @@ impl SyscallHandler for Linux {
                 Err(Errno::ENOSYS)
             }
         };
+        if let Some(t) = self.tracer.borrow_mut().as_mut() {
+            let r = match res {
+                Ok(v) => format!("{v:#x}"),
+                Err(e) => format!("-{}", e.name()),
+            };
+            let blocked = if k.sched.no_result { " (blocked)" } else { "" };
+            t(&format!(
+                "[{}] {}({:#x}, {:#x}, {:#x}, {:#x}) = {r}{blocked}",
+                k.sched.current,
+                sysno.name(),
+                args[0],
+                args[1],
+                args[2],
+                args[3]
+            ));
+        }
         if let Err(e) = res {
             st.errors += 1;
             log::debug!("{}({:x?}) = -{e}", sysno.name(), &args[..4]);

@@ -7,6 +7,8 @@ members = [
     "crates/rustidbg-linux",
     "crates/rustidbg-jni",
     "crates/rustidbg-android",
+    "crates/rustidbg-cli",
+    "xtask",
 ]
 
 [workspace.package]
@@ -23,6 +25,7 @@ rustidbg-elf = { path = "crates/rustidbg-elf" }
 rustidbg-linux = { path = "crates/rustidbg-linux" }
 rustidbg-jni = { path = "crates/rustidbg-jni" }
 rustidbg-android = { path = "crates/rustidbg-android" }
+rustidbg-cli = { path = "crates/rustidbg-cli" }
 thiserror = "2"
 log = "0.4"
 env_logger = "0.11"

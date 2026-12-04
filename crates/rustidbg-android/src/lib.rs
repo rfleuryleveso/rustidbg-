@@ -289,6 +289,11 @@ impl AndroidEmulator {
         Ok(vm)
     }
 
+    /// The Java VM if one has been created.
+    pub fn vm_if_created(&self) -> Option<Rc<Vm>> {
+        self.vm.clone()
+    }
+
     /// Load an app library from a host file and run its `JNI_OnLoad`, if any.
     /// Returns the module and the JNI version `JNI_OnLoad` reported.
     pub fn load_jni_library(

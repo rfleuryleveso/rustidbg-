@@ -23,6 +23,20 @@ jobs:
       - name: Test
         run: cargo test --workspace
 
+  matrix:
+    name: Syscall and JNI coverage matrix
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: docs/COVERAGE.md is current and complete
+        run: cargo xtask coverage --check
+      - name: Docs
+        run: cargo doc --workspace --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+
   coverage:
     runs-on: ubuntu-latest
     steps:

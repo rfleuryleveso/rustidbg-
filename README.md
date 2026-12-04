@@ -13,14 +13,17 @@ The goal is to match unidbg's core use case and do better on three points:
 * **Test coverage.** Per-syscall and per-JNI-function tests on both ABIs,
   line coverage in CI, and a generated coverage matrix.
 
-> Status: **milestone 5 of 6.** Bionic's own `libc.so` (Android 6.0) loads and
+> Status: **all six milestones done.** Bionic's own `libc.so` (Android 6.0) loads and
 > initializes on ARM64 and ARM32, and library code can call `printf`, `malloc`,
 > `qsort`, `dlopen`, `fopen`, `opendir`, `mmap`, `__system_property_get` and so on
 > against a virtual filesystem with a synthesized `/proc`. A fake JVM runs
-> `JNI_OnLoad` and native methods, with all 229 `JNIEnv` functions implemented and
-> each one exercised by a test on both ABIs. Bionic's pthreads run on a
-> deterministic scheduler with real futexes and virtual time, and signals reach
-> guest handlers, including `SIGSEGV` from a faulting access. See [docs/ROADMAP.md](docs/ROADMAP.md).
+> `JNI_OnLoad` and native methods, with all 229 `JNIEnv` functions implemented.
+> Bionic's pthreads run on a deterministic scheduler with real futexes and
+> virtual time, signals reach guest handlers, and sockets, `poll`/`select`/`epoll`,
+> `eventfd`, `timerfd` and `signalfd` work. Every handled syscall (140 on ARM64,
+> 195 on ARM32) and every JNI function is exercised by a test on both ABIs:
+> see [docs/COVERAGE.md](docs/COVERAGE.md), generated from the test suite and
+> checked in CI. Plan and history: [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Workspace
 
@@ -31,9 +34,9 @@ The goal is to match unidbg's core use case and do better on three points:
 | `rustidbg-elf` | ELF parser and Bionic-compatible dynamic linker: REL/RELA, Android packed relocations (APS2), RELR, IFUNC/IRELATIVE, GNU and SysV hash, symbol versions, RELRO, constructor ordering, load rollback; host `libdl` (`dlopen`, `dlsym`, `dladdr`, `dl_iterate_phdr`, `dl_unwind_find_exidx`, ...) |
 | `rustidbg-linux` | Syscall layer with tables generated from Linux 6.12 for both ABIs and per-syscall statistics that include unimplemented calls; overlay VFS with host mounts, descriptor table, pipes, synthesized `/proc`, file-backed `mmap`; threads with a deterministic scheduler, futexes, virtual time and deadlock detection; signals with kernel-layout frames and fault delivery |
 | `rustidbg-jni` | Fake JVM: the complete `JNIEnv` (233 slots) and `JavaVM` tables, ART-style indirect references, a `Jvm` trait for app-specific Java behaviour, built-in `java.lang` basics, per-slot call statistics |
-| `rustidbg-android` | `AndroidEmulator`: process setup (TLS, `KernelArgumentBlock`, auxv), bundled Bionic SDK 23 libraries (also visible at `/system/lib[64]`), system properties, `liblog` to an in-memory logcat, JNI entry points, high-level API |
-
-Planned: `rustidbg-cli`.
+| `rustidbg-android` | `AndroidEmulator`: process setup (TLS, `KernelArgumentBlock`, auxv), bundled Bionic SDK 23 libraries (also visible at `/system/lib[64]`), system properties (readable, and settable through `property_service`), `liblog` and `/dev/socket/logdw` to an in-memory logcat, JNI entry points, high-level API |
+| `rustidbg-cli` | The `rustidbg` command: call functions and JNI methods from the shell, with instruction, memory, syscall and JNI tracing |
+| `xtask` | `cargo xtask coverage`: builds [docs/COVERAGE.md](docs/COVERAGE.md) from the test suite |
 
 ## Example
 
@@ -133,8 +136,53 @@ println!("{:?}", android.linux.threads());        // tid, name and state of each
   `SIGSEGV`, `SIGILL` or `SIGTRAP` when the guest handles it. A default action
   that kills ends emulation with `Error::Signal`.
 * Threads must call `AttachCurrentThread` before using JNI; each gets its own
-  `JNIEnv`. All threads share one local reference table.
+  `JNIEnv` and its own local references. As in ART, a local reference used on
+  another thread is an error that names both threads.
 * `fork` fails with `EAGAIN`; there is one process.
+
+### Networking and I/O
+
+```rust
+struct Server;
+impl Network for Server {
+    fn connect(&mut self, to: &SockAddr) -> Result<Box<dyn RemoteStream>, Errno> {
+        // a scripted peer: RemoteStream::send/recv see the guest's bytes
+        Err(Errno::ECONNREFUSED)
+    }
+}
+android.linux.set_network(Server);
+```
+
+* `AF_UNIX` (path, abstract, `socketpair`, `SCM_RIGHTS`), and `AF_INET`/`AF_INET6`
+  on loopback, work inside the process: TCP, UDP, `SOCK_SEQPACKET`, `accept`,
+  `shutdown`, `MSG_PEEK`/`MSG_WAITALL`/`MSG_DONTWAIT`, `SIGPIPE` and
+  `MSG_NOSIGNAL`, socket options, and `/proc/net/{tcp,tcp6,udp,udp6,unix}`.
+* Any other address goes to the `Network` you install. The default behaves
+  like a device without connectivity (`ENETUNREACH`), so nothing leaves the
+  host and runs stay deterministic. The device's address is 10.0.2.15.
+* `poll`, `ppoll`, `select`, `pselect6`, `epoll` (level- and edge-triggered,
+  `EPOLLONESHOT`), `eventfd`, `timerfd` and `signalfd` block threads in
+  virtual time. A signal interrupts a blocked call with `EINTR` or restarts
+  it with `SA_RESTART`.
+* `/dev/socket/property_service` sets properties (`ro.*` only once, as `init`
+  enforces), and `/dev/socket/logdw` feeds the logcat, as on a device.
+
+### Command line
+
+```sh
+cargo install --path crates/rustidbg-cli
+rustidbg run libnative.so --call add 2 3 --call hash str:abc hex:00ff
+rustidbg run libnative.so --jni 'com/example/Native.scale(F)F' 2.0 --trace-jni
+rustidbg run libnative.so --call init --trace-syscalls --trace-insn --trace-mem --trace-out trace.txt
+```
+
+`rustidbg run` loads the library (with `JNI_OnLoad` when a `--jni` call is
+given) and makes the calls in order. Return values go to stdout. Guest
+output, the logcat, traces and a summary of the syscalls and JNI functions
+used (with any that are not implemented) go to stderr. `--prop`, `--mount`,
+`--env`, `--lib-dir`, `--threads` and `--lenient-jni` set up the process;
+`rustidbg help` lists them. Instruction traces name the module, offset and
+exported symbol (`insn 0x400b5c1c [2] libfoo.so+0x1c1c f+0x0`).
 
 ### How it works
 
@@ -159,13 +207,20 @@ Requirements: a Rust toolchain (1.80+), CMake and a C compiler (to build Unicorn
 
 ```sh
 cargo test --workspace
+cargo xtask coverage          # regenerate docs/COVERAGE.md
+cargo xtask coverage --check  # what CI runs: up to date, nothing handled left untested
 ```
+
+`Linux::set_tracer` and `Vm::set_tracer` give the same traces as the CLI to
+library users. With `RUSTIDBG_TRACE_DIR` set, every kernel and VM writes its
+call counters there when dropped.
 
 Helper scripts in `tools/`:
 
 * `asm-blob.sh` regenerates the hand-assembled test blobs (clang, llvm-objcopy).
 * `build-fixtures.sh` rebuilds the freestanding ELF test libraries (clang, lld; no NDK needed).
 * `gen-syscalls.py` regenerates the syscall number tables from the kernel's `syscall.tbl`.
+* `gen-sysnr.py` writes `SYS_*` numbers for the fixtures from those tables (run by `build-fixtures.sh`).
 
 The bundled Bionic libraries are described in
 [crates/rustidbg-android/libs/NOTICE.md](crates/rustidbg-android/libs/NOTICE.md).

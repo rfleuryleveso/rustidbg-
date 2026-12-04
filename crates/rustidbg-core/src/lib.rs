@@ -18,7 +18,7 @@ pub mod memory;
 
 pub use abi::{Arg, ArgCursor, Ret, VaList};
 pub use arch::{Arch, Reg};
-pub use backend::{Backend, Fault, FaultKind, StopReason};
+pub use backend::{Backend, Fault, FaultKind, MemAccess, StopReason};
 pub use emulator::{CpuContext, CpuSnapshot, Emulator, EmulatorConfig, HostFn, SyscallHandler};
 pub use error::{Error, Result};
 pub use memory::{page_ceil, page_floor, MemoryMap, Perm, Region, PAGE_SIZE};

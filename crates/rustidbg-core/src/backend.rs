@@ -71,6 +71,17 @@ pub const INTNO_BKPT: u32 = 7;
 /// Exception number of an undefined instruction, QEMU's `EXCP_UDEF`.
 pub const INTNO_UDEF: u32 = 1;
 
+/// A guest data access reported by [`Backend::set_mem_trace`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemAccess {
+    /// True for a write, false for a read.
+    pub write: bool,
+    pub addr: u64,
+    pub size: u32,
+    /// The value written (0 for reads, which are reported before they happen).
+    pub value: u64,
+}
+
 /// A CPU emulation backend.
 pub trait Backend {
     /// The guest architecture.
@@ -105,6 +116,17 @@ pub trait Backend {
     /// Install a per-instruction trace callback, or remove it with `None`.
     /// The callback receives the address and size of each instruction.
     fn set_code_trace(&mut self, cb: Option<Box<dyn FnMut(u64, u32)>>) -> Result<()>;
+
+    /// Install a data access trace callback, or remove it with `None`.
+    /// Backends without memory hooks keep the default, which refuses.
+    fn set_mem_trace(&mut self, cb: Option<Box<dyn FnMut(MemAccess)>>) -> Result<()> {
+        match cb {
+            None => Ok(()),
+            Some(_) => Err(crate::Error::Other(
+                "this backend cannot trace memory accesses".into(),
+            )),
+        }
+    }
 
     /// Save the complete CPU state: integer and SIMD registers, flags, TLS
     /// and the execution state (ARM or Thumb).

@@ -49,6 +49,9 @@ const METHOD_ID_BASE: u64 = 0x5a00_0000;
 /// Base of `jfieldID` values.
 const FIELD_ID_BASE: u64 = 0x5b00_0000;
 
+/// Receives one line per traced call (see `set_tracer`).
+pub type Tracer = Box<dyn FnMut(&str)>;
+
 /// A method or field: what a `jmethodID` or `jfieldID` stands for.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Member {
@@ -92,6 +95,8 @@ pub struct Vm {
     thread: RefCell<Option<ThreadResolver>>,
     /// `JNIEnv` of each attached thread.
     envs: RefCell<std::collections::BTreeMap<u32, u64>>,
+    /// Receives one line per `JNIEnv` call when set.
+    tracer: RefCell<Option<Tracer>>,
 }
 
 impl Vm {
@@ -108,6 +113,7 @@ impl Vm {
             resolver: RefCell::new(None),
             thread: RefCell::new(None),
             envs: RefCell::new(std::collections::BTreeMap::new()),
+            tracer: RefCell::new(None),
         });
         env::install(&vm, emu)?;
         invoke::install(&vm, emu)?;
@@ -145,9 +151,11 @@ impl Vm {
     /// `AttachCurrentThread`, which gives each its own `JNIEnv`, and `GetEnv`
     /// on a thread that is not attached returns `JNI_EDETACHED`.
     ///
-    /// All threads share one local reference table.
+    /// Each thread has its own local references, as in ART.
     pub fn set_thread_resolver(&self, f: impl Fn() -> u32 + 'static) {
         let main = f();
+        let old = self.current_tid();
+        self.state.borrow_mut().refs.rename_thread(old, main);
         *self.thread.borrow_mut() = Some(Rc::new(f));
         let mut envs = self.envs.borrow_mut();
         envs.clear();
@@ -189,6 +197,8 @@ impl Vm {
             Some(&e) if e == self.env.get() => true,
             Some(_) => {
                 envs.remove(&tid);
+                drop(envs);
+                self.state.borrow_mut().refs.drop_thread(tid);
                 true
             }
             None => false,
@@ -315,41 +325,49 @@ impl Vm {
 
     // -------------------------------------------------------- references
 
-    /// The object behind a guest reference.
-    pub fn deref(&self, r: u64) -> Result<Option<Obj>> {
-        self.state
-            .borrow()
-            .refs
-            .get(r)
-            .map_err(|_| Error::Callback {
-                name: "jni".into(),
-                msg: format!(
-                    "invalid JNI reference {r:#x} (deleted, or from a popped local frame?)"
-                ),
-            })
+    /// The guest thread running now (0 without a thread resolver).
+    fn current_tid(&self) -> u32 {
+        let f = self.thread.borrow().clone();
+        f.map_or(0, |f| f())
     }
 
-    /// Create a local reference in the current frame.
+    /// The reference tables, with the current thread's locals selected.
+    pub(crate) fn refs(&self) -> std::cell::RefMut<'_, Refs> {
+        let tid = self.current_tid();
+        let mut r = std::cell::RefMut::map(self.state.borrow_mut(), |s| &mut s.refs);
+        r.set_thread(tid);
+        r
+    }
+
+    /// The object behind a guest reference.
+    pub fn deref(&self, r: u64) -> Result<Option<Obj>> {
+        self.refs().get(r).map_err(|e| Error::Callback {
+            name: "jni".into(),
+            msg: e.to_string(),
+        })
+    }
+
+    /// Create a local reference in the current thread's current frame.
     pub fn new_local(&self, o: Option<Obj>) -> u64 {
-        self.state.borrow_mut().refs.new_local(o)
+        self.refs().new_local(o)
     }
 
     /// Create a global reference (it lives until `DeleteGlobalRef`).
     pub fn new_global(&self, o: Option<Obj>) -> u64 {
-        self.state.borrow_mut().refs.new_global(o)
+        self.refs().new_global(o)
     }
 
     pub fn push_local_frame(&self) {
-        self.state.borrow_mut().refs.push_frame();
+        self.refs().push_frame();
     }
 
     pub fn pop_local_frame(&self) {
-        self.state.borrow_mut().refs.pop_frame();
+        self.refs().pop_frame();
     }
 
-    /// Number of live local references in the current frame.
+    /// Number of live local references in the current thread's frame.
     pub fn local_ref_count(&self) -> usize {
-        self.state.borrow().refs.local_count()
+        self.refs().local_count()
     }
 
     /// Number of live guest buffers handed out by `Get*Chars`/`Get*Elements`.
@@ -734,8 +752,74 @@ impl Vm {
             .collect()
     }
 
+    /// Trace every `JNIEnv` call: `JNIEnv->Name(args) = result`, with IDs
+    /// and references shown as the members and objects they stand for.
+    pub fn set_tracer(&self, f: Option<Tracer>) {
+        *self.tracer.borrow_mut() = f;
+    }
+
+    pub(crate) fn tracing(&self) -> bool {
+        self.tracer.borrow().is_some()
+    }
+
+    pub(crate) fn trace(&self, line: &str) {
+        if let Some(f) = self.tracer.borrow_mut().as_mut() {
+            f(line);
+        }
+    }
+
+    /// A raw argument as the VM sees it: a member ID, an object reference,
+    /// or a number.
+    pub(crate) fn describe_arg(&self, v: u64) -> String {
+        if let Some(m) = self.method(v).or_else(|| self.field(v)) {
+            return format!("{}.{}{}", m.class, m.name, m.sig);
+        }
+        if v != 0 && v & 3 != 0 && v < 1 << 32 {
+            let o = self.state.try_borrow_mut().ok().and_then(|mut st| {
+                let tid = self
+                    .thread
+                    .try_borrow()
+                    .ok()
+                    .and_then(|f| f.as_ref().map(|f| f()));
+                st.refs.set_thread(tid.unwrap_or(0));
+                st.refs.get(v).ok().flatten()
+            });
+            if let Some(o) = o {
+                return match o.as_string() {
+                    Some(s) => format!("{v:#x} {s:?}"),
+                    None => format!("{v:#x} <{}>", o.class),
+                };
+            }
+        }
+        format!("{v:#x}")
+    }
+
     /// Number of `MonitorEnter` minus `MonitorExit` calls.
     pub fn monitor_depth(&self) -> i64 {
         self.state.borrow().monitors
+    }
+}
+
+impl Drop for Vm {
+    /// With `RUSTIDBG_TRACE_DIR` set, write the slot counters there for
+    /// `cargo xtask coverage`: lines `env|vm name calls`.
+    fn drop(&mut self) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let Some(dir) = std::env::var_os("RUSTIDBG_TRACE_DIR") else {
+            return;
+        };
+        let mut out = String::new();
+        for (n, c) in self.slot_stats() {
+            out += &format!("env\t{n}\t{c}\n");
+        }
+        for (n, c) in self.invoke_stats() {
+            out += &format!("vm\t{n}\t{c}\n");
+        }
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let _ = std::fs::create_dir_all(&dir);
+        let path =
+            std::path::PathBuf::from(dir).join(format!("jni-{}-{n}.tsv", std::process::id()));
+        let _ = std::fs::write(path, out);
     }
 }

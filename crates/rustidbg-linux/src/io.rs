@@ -3,13 +3,13 @@
 //!
 //! # Readiness
 //!
-//! [`poll_mask`] computes the `POLL*` bits of any open file description from
+//! `poll_mask` computes the `POLL*` bits of any open file description from
 //! its current state, the way each kernel driver's `poll` method does.
 //!
 //! # Blocking
 //!
 //! A syscall that has to wait for I/O blocks its thread with
-//! [`sched::block_io`]: the program counter goes back to the `svc` and the
+//! `sched::block_io`: the program counter goes back to the `svc` and the
 //! thread sleeps until any I/O happens ([`Sched::io_epoch`](crate::sched::Sched)
 //! moves), then runs the syscall again. The syscall re-checks readiness and
 //! either completes or blocks again, so no driver needs wait queues. A

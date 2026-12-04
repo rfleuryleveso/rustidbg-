@@ -1,0 +1,21 @@
+[package]
+name = "rustidbg-cli"
+description = "Command line front end for rustidbg: run and trace Android native libraries"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "rustidbg"
+path = "src/main.rs"
+
+[dependencies]
+rustidbg-core.workspace = true
+rustidbg-elf.workspace = true
+rustidbg-linux.workspace = true
+rustidbg-jni.workspace = true
+rustidbg-android.workspace = true
+log.workspace = true
+env_logger.workspace = true
